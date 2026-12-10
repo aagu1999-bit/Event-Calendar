@@ -22,6 +22,7 @@ import { useState, useEffect, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useScraperIntakeStore } from "../store";
 import { getEmoji, formatTime, parseRegion } from "../shared/parseEvents";
+import { prepareWebEvents, weekendRange } from "../shared/webEvents";
 
 // Inline fetch wrapper that surfaces server errors as a thrown string.
 async function api(path, opts) {
@@ -167,6 +168,81 @@ function rowToEvent(row) {
     _scraperPostId: postId,
     _scraperRunId: row["RUN ID"] || "",
   };
+}
+
+
+// 🌐 Websites panel — Event-Scout's Web_Events tab (Posh, Eventbrite, …).
+// Read-only: nothing is written back to the sheet. Imported ids are
+// remembered in localStorage so the same event isn't sent twice.
+const WEB_SEEN_KEY = "cge_imported_web_events";
+function loadSeen() { try { return new Set(JSON.parse(localStorage.getItem(WEB_SEEN_KEY) || "[]")); } catch { return new Set(); } }
+function saveSeen(set) { try { localStorage.setItem(WEB_SEEN_KEY, JSON.stringify([...set].slice(-3000))); } catch { /* ignore */ } }
+
+function WebEventsPanel({ onSend }) {
+  const [rows, setRows] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const [offset, setOffset] = useState(0);
+  const [skip, setSkip] = useState(() => new Set());
+  const range = useMemo(() => weekendRange(new Date(), offset), [offset]);
+  const prepared = useMemo(
+    () => (rows ? prepareWebEvents(rows, { ...range, alreadyImported: loadSeen() }) : null),
+    [rows, range]
+  );
+  async function load() {
+    setLoading(true); setError("");
+    try { const d = await api("/api/web-events"); setRows(d.events || []); setSkip(new Set()); }
+    catch (e) { setError(String(e.message || e)); }
+    finally { setLoading(false); }
+  }
+  const chosen = prepared ? prepared.events.filter((e) => !skip.has(e.id)) : [];
+  const fmt = (d) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  const send = () => {
+    const seen = loadSeen();
+    chosen.forEach((e) => seen.add(e.id));
+    saveSeen(seen);
+    onSend(chosen);
+  };
+  const btn = { padding: "8px 12px", border: "1px solid #d1d5db", borderRadius: 6, background: "white", fontSize: 13, cursor: "pointer" };
+  return (
+    <div style={{ marginTop: 16, padding: 16, border: "1px solid #bfdbfe", background: "#eff6ff", borderRadius: 8, color: "#111827" }}>
+      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+        <b style={{ fontSize: 16 }}>🌐 Websites (Posh, Eventbrite…)</b>
+        <span style={{ color: "#6b7280", fontSize: 13 }}>From Event-Scout's <code>Web_Events</code> tab · read-only</span>
+      </div>
+      <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap", alignItems: "center" }}>
+        <button style={btn} onClick={load} disabled={loading}>{loading ? "Loading…" : rows ? "↻ Refresh" : "↻ Load web events"}</button>
+        {[0, 1].map((o) => (
+          <button key={o} onClick={() => setOffset(o)} style={{ ...btn, background: offset === o ? "#2563eb" : "white", color: offset === o ? "white" : "#1f2937" }}>
+            {o === 0 ? "This weekend" : "Next weekend"} ({fmt(weekendRange(new Date(), o).start)}–{fmt(weekendRange(new Date(), o).end)})
+          </button>
+        ))}
+      </div>
+      {error && <div style={{ marginTop: 10, color: "#b91c1c", fontSize: 13 }}><b>Couldn't load:</b> {error}</div>}
+      {prepared && (
+        <>
+          <div style={{ marginTop: 10, fontSize: 13, color: "#374151" }}>
+            <b>{prepared.events.length}</b> for this weekend · {prepared.skipped.outOfRange} other dates · {prepared.skipped.seen} already sent · {prepared.skipped.duplicate} duplicates · {prepared.skipped.noDate} no date
+          </div>
+          <div style={{ marginTop: 8, maxHeight: 320, overflow: "auto", background: "white", border: "1px solid #e5e7eb", borderRadius: 6 }}>
+            {prepared.events.length === 0 && <div style={{ padding: 12, color: "#6b7280", fontSize: 13 }}>Nothing new for this weekend. Event-Scout may not have run recently.</div>}
+            {prepared.events.map((e) => (
+              <label key={e.id} style={{ display: "flex", gap: 10, padding: "8px 12px", borderBottom: "1px solid #f3f4f6", fontSize: 13, alignItems: "flex-start" }}>
+                <input type="checkbox" checked={!skip.has(e.id)} onChange={() => setSkip((p) => { const n = new Set(p); n.has(e.id) ? n.delete(e.id) : n.add(e.id); return n; })} />
+                <span style={{ flex: 1 }}>
+                  <b>{e.name}</b> <span style={{ color: "#2563eb", fontSize: 11 }}>{e._sourceLabel}</span><br />
+                  <span style={{ color: "#6b7280" }}>{e.day} {e.date} · {e.time || "time TBD"} · {e.venue || "venue ?"} · {e.area || "city ?"} · {e.region || "⚠ region?"}</span>
+                </span>
+              </label>
+            ))}
+          </div>
+          <button onClick={send} disabled={chosen.length === 0} style={{ ...btn, marginTop: 10, background: chosen.length ? "#2563eb" : "#9ca3af", color: "white", border: "none", fontWeight: 700 }}>
+            📤 Send {chosen.length} to Review
+          </button>
+        </>
+      )}
+    </div>
+  );
 }
 
 export default function ScraperReview() {
@@ -357,6 +433,8 @@ export default function ScraperReview() {
           where you do your final refinement.
         </div>
       </div>
+
+      <WebEventsPanel onSend={(evs) => { setIntake(evs); navigate("/review"); }} />
 
       {statusStrip}
 
