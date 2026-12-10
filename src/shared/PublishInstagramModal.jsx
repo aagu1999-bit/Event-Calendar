@@ -12,6 +12,7 @@ import {
   splitIntoCarousels,
 } from "./igPublish.js";
 import { stripBlockedIgMentions, hasBlockedIgMention } from "./blockedAccounts.js";
+import { makeStoryBlob } from "./storyImage.js";
 
 // Modal that publishes the finished weekend carousel to Instagram.
 //
@@ -253,9 +254,20 @@ export function PublishInstagramModal({
       for (const i of selectedIndices) {
         const blob = await renderSlideToBlob(i);
         if (!blob) throw new Error(`slide ${i + 1} failed to render`);
+        // Stories are 9:16, so they get their own image (the whole slide on a
+        // blurred backdrop) instead of the feed image, which Instagram would
+        // crop and zoom.
+        const feedBase64 = await blobToBase64(blob);
+        let storyBase64 = "";
+        if (alsoPostStory) {
+          const storyBlob = await makeStoryBlob(blob);
+          if (!storyBlob) throw new Error(`slide ${i + 1} couldn't be prepared as a Story`);
+          storyBase64 = await blobToBase64(storyBlob);
+        }
         selected.push({
           slideIndex: i,
-          imageBase64: await blobToBase64(blob),
+          imageBase64: storyOnly ? storyBase64 : feedBase64,
+          storyImageBase64: storyOnly ? "" : storyBase64,
           userTags: plan.userTagsPerSlide[i] || [],
           day: Array.isArray(slideDays) ? slideDays[i] || null : null,
         });
@@ -269,6 +281,7 @@ export function PublishInstagramModal({
           slideIndex: s.slideIndex,
           day: s.day,
           imageBase64: s.imageBase64,
+          storyImageBase64: s.storyImageBase64,
           userTags: s.userTags,
           scheduledAt: schedules[s.slideIndex]?.scheduledAt || Date.now(),
           immediate: !!schedules[s.slideIndex]?.immediate,
@@ -323,6 +336,7 @@ export function PublishInstagramModal({
                 storyOnly,
                 slides: group.map((s) => ({
                   imageBase64: s.imageBase64,
+                  storyImageBase64: s.storyImageBase64,
                   userTags: s.userTags,
                 })),
               }),
