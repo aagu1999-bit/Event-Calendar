@@ -3056,6 +3056,11 @@ export default function ReviewQueue({ betaMode = false } = {}) {
                             🔁 Regular
                           </span>
                         )}
+                        {ev._source === "event-scout" && (
+                          <span title={`Scraped from ${ev._sourceLabel || "the web"} by Event-Scout`} style={{ marginLeft: 8, fontSize: "0.55rem", padding: "1px 6px", borderRadius: 3, background: "rgba(96,165,250,0.18)", color: "#60A5FA", letterSpacing: "0.5px", textTransform: "uppercase", fontWeight: 700, verticalAlign: "middle" }}>
+                            🌐 {ev._sourceLabel || "Web"}
+                          </span>
+                        )}
                         {ev._booking?.series && (() => {
                           // Website promoter flagged this booking as recurring.
                           // Shows the pattern (Weekly/Monthly/…) when the website

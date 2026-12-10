@@ -1993,7 +1993,7 @@ function _diagnosePrivateKey(key) {
   return null;
 }
 
-async function openWeekendReviewSheet() {
+async function openWeekendReviewSheet(tabTitle = WEEKEND_REVIEW_TAB) {
   if (!SA_EMAIL || !SA_KEY) {
     throw new Error(
       "GOOGLE_SERVICE_ACCOUNT_EMAIL and GOOGLE_SERVICE_ACCOUNT_KEY must be set " +
@@ -2041,7 +2041,13 @@ async function openWeekendReviewSheet() {
     }
     throw e;
   }
-  const sheet = doc.sheetsByTitle[WEEKEND_REVIEW_TAB];
+  const sheet = doc.sheetsByTitle[tabTitle];
+  if (!sheet && tabTitle !== WEEKEND_REVIEW_TAB) {
+    throw new Error(
+      `'${tabTitle}' tab not found in spreadsheet. Event-Scout creates it on its first run — ` +
+      `run Event-Scout once (it appends to the same Instagram_Events_Master sheet).`
+    );
+  }
   if (!sheet) {
     throw new Error(
       `'${WEEKEND_REVIEW_TAB}' tab not found in spreadsheet. Open the Insta-Scraper ` +
@@ -2112,8 +2118,8 @@ async function loadSheetColumns(sheet, neededHeaders) {
 //   · explicit visibility into what's in the sheet (no library magic)
 //   · no header-shape constraints
 //   · a /debug endpoint that returns row/col counts for diagnosability
-async function readWeekendReviewAsObjects() {
-  const sheet = await openWeekendReviewSheet();
+async function readWeekendReviewAsObjects(tabTitle = WEEKEND_REVIEW_TAB) {
+  const sheet = await openWeekendReviewSheet(tabTitle);
   await sheet.loadCells();
   const rowCount = sheet.rowCount;
   const colCount = sheet.columnCount;
@@ -2161,6 +2167,16 @@ async function readWeekendReviewAsObjects() {
   }
   return { events, headers, rowCount, colCount, reason: "ok" };
 }
+
+// Event-Scout's Web_Events tab (Posh / Eventbrite / etc.). Read-only.
+app.get("/api/web-events", async (_req, res) => {
+  try {
+    const { events, headers } = await readWeekendReviewAsObjects("Web_Events");
+    res.json({ events, total: events.length, headers });
+  } catch (e) {
+    res.status(500).json({ error: String(e?.message || e) });
+  }
+});
 
 app.get("/api/weekend-review", async (_req, res) => {
   try {
