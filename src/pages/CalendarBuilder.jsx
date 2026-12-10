@@ -10,6 +10,7 @@ import { tagPngWithCgeExport } from "../shared/pngMetadata.js";
 import { PhotoLibraryModal } from "../shared/PhotoLibraryModal.jsx";
 import { ExportLibraryModal } from "../shared/ExportLibraryModal.jsx";
 import { PublishInstagramModal } from "../shared/PublishInstagramModal.jsx";
+import { ScheduledPostsModal } from "../shared/ScheduledPostsModal.jsx";
 import { isBlockedIgHandle, stripBlockedIgLinks } from "../shared/blockedAccounts.js";
 
 // ==================== COLOR SYSTEM ====================
@@ -1862,6 +1863,7 @@ export default function CalendarBuilder() {
   // CGE (or happyhourhqnj) IG via Composio. Reuses the caption generator
   // for the draft text; opens on operator demand only.
   const [igPublishOpen, setIgPublishOpen] = useState(false);
+  const [igScheduledOpen, setIgScheduledOpen] = useState(false);
 
   const dl = (pi) => {
     const cv = document.createElement("canvas");
@@ -2307,6 +2309,11 @@ export default function CalendarBuilder() {
                     📱 Post to IG
                   </button>
                 )}
+                <button onClick={() => setIgScheduledOpen(true)}
+                  title="See, change or cancel Instagram posts that are scheduled"
+                  style={{ ...B, background: "rgba(99,179,237,0.12)", color: "#63B3ED", border: "1px solid rgba(99,179,237,0.4)" }}>
+                  📅 Scheduled
+                </button>
                 <input ref={fileRef} type="file" accept=".csv,.tsv,.txt,.xlsx,.xls" onChange={handleFile} style={{ display: "none" }} />
                 <button onClick={() => { setEditId(null); setNev({ day: "Fri", time: "", name: "", venue: "", area: "", region: "North", type: "", igHandle: "", featured: false }); setShowAdd(!showAdd); }} style={{ ...B, background: "rgba(250,204,21,0.15)", color: "#FACC15" }}>+ Add</button>
               </div>
@@ -2640,6 +2647,7 @@ export default function CalendarBuilder() {
         title="Saved Calendars"
         hint="Click any to reopen it — events + styling restore here in this tab."
       />
+      <ScheduledPostsModal open={igScheduledOpen} onClose={() => setIgScheduledOpen(false)} />
       <PublishInstagramModal
         open={igPublishOpen}
         onClose={() => setIgPublishOpen(false)}

@@ -38,6 +38,8 @@ import * as perplexityResearch from "./perplexityResearch.js";
 import { isConsumerKey, executeTool as mcpExecuteTool, listConnections as mcpListConnections } from "./composioMcp.js";
 import { createWithTagFallback, removeBlockedUserTags, IG_CAROUSEL_MAX, IG_CAROUSEL_TRY_MAX } from "./src/shared/igPublish.js";
 import { scrubForWebsite, stripBlockedIgMentions } from "./src/shared/blockedAccounts.js";
+import { getPool } from "./db.js";
+import { createMemoryQueue, createSqlQueue } from "./igQueue.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.env.PORT || "5000", 10);
@@ -2985,6 +2987,163 @@ async function publishSingleSlideToFeed({
   return { mediaId, permalink, story, droppedTags: [...droppedTags] };
 }
 
+// An error with a machine-readable code, so callers can answer precisely.
+class IgPublishError extends Error {
+  constructor(code, message, status) { super(message); this.code = code; this.status = status; }
+}
+
+// Sends ONE Instagram post for real: a Story per slide (storyOnly), a single
+// image post (1 slide), or a carousel (2+ slides), plus a Story per slide when
+// alsoPostStory. Shared by "post now" and the scheduler so both behave the same.
+// Returns { mediaId, permalink, stories, droppedTags }.
+async function publishPostNow({ igAccount, slides, caption, alsoPostStory, storyOnly, origin }) {
+  if (!origin) {
+    throw new IgPublishError("no_origin", "Server could not resolve its own public URL. Is this behind a proxy without X-Forwarded-* headers? (Set IG_PUBLIC_ORIGIN.)", 500);
+  }
+  // Look up the IG user id for this connected account so the publish calls
+  // use a real numeric id instead of "me" (ambiguous when several accounts
+  // are connected through the same Composio org).
+  const userInfo = await composioExecute("INSTAGRAM_GET_USER_INFO", igAccount, { ig_user_id: "me" });
+  const igUserId = String(userInfo?.response_data?.id || userInfo?.data?.id || userInfo?.id || "me");
+
+  // Stories only: no feed post. Every slide goes up as its own Story.
+  if (storyOnly) {
+    const stories = [];
+    const dropped = new Set();
+    for (let i = 0; i < slides.length; i++) {
+      const r = await publishSingleSlideToFeed({
+        slide: slides[i], caption: "", igAccount, igUserId, origin, storyOnly: true,
+      });
+      stories.push({ ...(r.story || { ok: false, error: "no story result" }), slideIndex: i });
+      for (const h of r.droppedTags) dropped.add(h);
+    }
+    if (stories.every((st) => !st.ok)) {
+      throw new IgPublishError("story_failed", stories[0]?.error || "Stories failed.", 502);
+    }
+    return { mediaId: "", permalink: null, stories, droppedTags: [...dropped] };
+  }
+
+  // Single slide: skip the carousel container entirely (Meta rejects
+  // carousels with fewer than 2 items) and post the one image.
+  if (slides.length === 1) {
+    const single = await publishSingleSlideToFeed({
+      slide: slides[0], caption, igAccount, igUserId, origin, alsoPostStory: !!alsoPostStory,
+    });
+    return {
+      mediaId: single.mediaId,
+      permalink: single.permalink,
+      stories: single.story ? [{ ...single.story, slideIndex: 0 }] : [],
+      droppedTags: single.droppedTags,
+    };
+  }
+
+  // Step 1 — stage each slide as a tmp-hosted JPEG. Collect the public
+  // URL + user_tags payload so each child container gets both.
+  const droppedTags = new Set();
+  const tokens = [];
+  const childSpecs = slides.map((s) => {
+    const token = makeIgTmpToken();
+    IG_TMP_IMAGES.set(token, {
+      buf: base64JpegToBuffer(s?.imageBase64),
+      expiresAt: Date.now() + IG_TMP_TTL_MS,
+    });
+    tokens.push(token);
+    return {
+      image_url: `${origin}/api/instagram/tmp-image/${token}.jpg`,
+      user_tags: Array.isArray(s?.userTags) ? s.userTags.slice(0, 20) : [],
+    };
+  });
+
+  // Steps 2–3 create the containers; nothing is live until step 4. For a
+  // carousel above 10 slides, a failure here is reported as
+  // "carousel_too_large" so the client can retry as several smaller ones.
+  let parentId = "";
+  try {
+    // Step 2 — one child container per slide, sequentially (keeps us well
+    // under Composio's per-connection rate limits).
+    const childIds = [];
+    for (let i = 0; i < childSpecs.length; i++) {
+      const spec = childSpecs[i];
+      const payload = { ig_user_id: igUserId, image_url: spec.image_url, is_carousel_item: true };
+      if (spec.user_tags.length) payload.user_tags = spec.user_tags;
+      const out = await createMediaContainer(igAccount, payload, droppedTags);
+      const id = out?.response_data?.id || out?.data?.id || out?.id;
+      if (!id) throw new Error(`child ${i + 1} returned no id`);
+      childIds.push(String(id));
+    }
+    // Step 3 — the parent carousel container carries the caption and the
+    // ordered child ids.
+    const parent = await composioExecute("INSTAGRAM_CREATE_CAROUSEL_CONTAINER", igAccount, {
+      ig_user_id: igUserId, caption, children: childIds,
+    });
+    parentId = String(parent?.response_data?.id || parent?.data?.id || parent?.id || "");
+    if (!parentId) throw new Error("carousel container returned no id");
+  } catch (err) {
+    if (slides.length > IG_CAROUSEL_MAX) {
+      for (const t of tokens) IG_TMP_IMAGES.delete(t);
+      console.warn(`[ig publish] a ${slides.length}-slide carousel could not be created:`, err?.message || err);
+      throw new IgPublishError("carousel_too_large", String(err?.message || err), 422);
+    }
+    throw err;
+  }
+
+  // Step 4 — publish, polling (max 90s) in case a child is still processing.
+  const published = await composioExecute("INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH", igAccount, {
+    ig_user_id: igUserId, creation_id: parentId, max_wait_seconds: 90, poll_interval_seconds: 3,
+  });
+  const mediaId = String(published?.response_data?.id || published?.data?.id || published?.id || "");
+
+  // Best-effort permalink — if this fails the post is still live.
+  let permalink = null;
+  if (mediaId) {
+    try {
+      const media = await composioExecute("INSTAGRAM_GET_IG_MEDIA", igAccount, { ig_media_id: mediaId, fields: "permalink" });
+      permalink = media?.response_data?.permalink || media?.data?.permalink || media?.permalink || null;
+    } catch (e) {
+      console.warn("[ig publish] permalink lookup failed:", e?.message || e);
+    }
+  }
+
+  // Optionally also post each slide as its own Story, AFTER the carousel
+  // succeeds so a Story failure never blocks the main post. The images are
+  // re-staged because Meta needs the URL to still be live while it processes.
+  const storyResults = [];
+  if (alsoPostStory) {
+    for (let i = 0; i < slides.length; i++) {
+      const spec = slides[i];
+      const storyToken = makeIgTmpToken();
+      IG_TMP_IMAGES.set(storyToken, {
+        buf: base64JpegToBuffer(spec?.storyImageBase64 || spec?.imageBase64),
+        expiresAt: Date.now() + IG_TMP_TTL_MS,
+      });
+      try {
+        const container = await createMediaContainer(igAccount, {
+          ig_user_id: igUserId,
+          image_url: `${origin}/api/instagram/tmp-image/${storyToken}.jpg`,
+          media_type: "STORIES",
+          user_tags: Array.isArray(spec?.userTags) ? spec.userTags.slice(0, 20) : [],
+        }, droppedTags);
+        const containerId = String(container?.response_data?.id || container?.data?.id || container?.id || "");
+        if (!containerId) throw new Error("story container returned no id");
+        const publishedStory = await composioExecute("INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH", igAccount, {
+          ig_user_id: igUserId, creation_id: containerId, max_wait_seconds: 60, poll_interval_seconds: 3,
+        });
+        const storyMediaId = String(publishedStory?.response_data?.id || publishedStory?.data?.id || publishedStory?.id || "");
+        storyResults.push({ ok: true, slideIndex: i, mediaId: storyMediaId });
+      } catch (storyErr) {
+        console.warn(`[ig publish] story slide ${i + 1} failed:`, storyErr?.message || storyErr);
+        storyResults.push({ ok: false, slideIndex: i, error: String(storyErr?.message || storyErr) });
+      } finally {
+        IG_TMP_IMAGES.delete(storyToken);
+      }
+    }
+  }
+
+  // The tokens aren't needed once Instagram has ingested the images.
+  for (const t of tokens) IG_TMP_IMAGES.delete(t);
+  return { mediaId, permalink, stories: storyResults, droppedTags: [...droppedTags] };
+}
+
 app.post("/api/instagram/publish-carousel", express.json({ limit: "64mb" }), async (req, res) => {
   try {
     if (!anyComposioKeyConfigured()) {
@@ -3006,351 +3165,234 @@ app.post("/api/instagram/publish-carousel", express.json({ limit: "64mb" }), asy
       return res.status(400).json({ error: "bad_caption", message: "Caption must be ≤ 2,200 characters." });
     }
     const caption = cleanIgCaption(rawCaption);
-
-    // Step 0 — look up the IG user id for this connected account. Lets
-    // us call the publish endpoints with a real numeric id instead of
-    // relying on "me" (which can be account-ambiguous when multiple are
-    // connected through the same Composio org).
-    const userInfo = await composioExecute("INSTAGRAM_GET_USER_INFO", igAccount, { ig_user_id: "me" });
-    const igUserId = String(userInfo?.response_data?.id || userInfo?.data?.id || userInfo?.id || "me");
-
-    const origin = publicOrigin(req) || "";
-    if (!origin) {
-      return res.status(500).json({ error: "no_origin", message: "Server could not resolve its own public URL. Is this behind a proxy without X-Forwarded-* headers?" });
-    }
-
-    // Stories only: no feed post. Every slide goes up as its own Story.
-    if (storyOnly) {
-      const stories = [];
-      const dropped = new Set();
-      for (let i = 0; i < slides.length; i++) {
-        const r = await publishSingleSlideToFeed({
-          slide: slides[i], caption: "", igAccount, igUserId, origin, storyOnly: true,
-        });
-        stories.push({ ...(r.story || { ok: false, error: "no story result" }), slideIndex: i });
-        for (const h of r.droppedTags) dropped.add(h);
-      }
-      if (stories.every((st) => !st.ok)) {
-        return res.status(502).json({ error: "story_failed", message: stories[0]?.error || "Stories failed." });
-      }
-      return res.json({ ok: true, mediaId: "", permalink: null, account: alias, stories, droppedTags: [...dropped] });
-    }
-
-    // Single-slide path: skip the carousel container entirely and just
-    // post the one image as a feed post. Meta rejects carousels with
-    // < 2 items, so we have to branch here.
-    if (slides.length === 1) {
-      const single = await publishSingleSlideToFeed({
-        slide: slides[0],
-        caption,
-        igAccount,
-        igUserId,
-        origin,
-        alsoPostStory: !!alsoPostStory,
-      });
-      return res.json({
-        ok: true,
-        mediaId: single.mediaId,
-        permalink: single.permalink,
-        account: alias,
-        stories: single.story ? [{ ...single.story, slideIndex: 0 }] : [],
-        droppedTags: single.droppedTags,
-      });
-    }
-
-    // Step 1 — stage each slide as a tmp-hosted JPEG. Collect the public
-    // URL + user_tags payload so each child container gets both.
-    const droppedTags = new Set();
-    const tokens = [];
-    const childSpecs = slides.map((s, i) => {
-      const token = makeIgTmpToken();
-      IG_TMP_IMAGES.set(token, {
-        buf: base64JpegToBuffer(s?.imageBase64),
-        expiresAt: Date.now() + IG_TMP_TTL_MS,
-      });
-      tokens.push(token);
-      return {
-        image_url: `${origin}/api/instagram/tmp-image/${token}.jpg`,
-        user_tags: Array.isArray(s?.userTags) ? s.userTags.slice(0, 20) : [],
-      };
+    const out = await publishPostNow({
+      igAccount, slides, caption, alsoPostStory: !!alsoPostStory, storyOnly: !!storyOnly, origin: publicOrigin(req) || "",
     });
-
-    // Steps 2–3 create the containers; nothing is live until step 4. For a
-    // carousel above 10 slides, a failure here is reported as
-    // "carousel_too_large" so the client can retry as several smaller ones.
-    let childIds = [];
-    let parentId = "";
-    try {
-      // Step 2 — create one child container per slide, sequentially (keeps
-      // us well under Composio's per-connection rate limits).
-      childIds = [];
-      for (let i = 0; i < childSpecs.length; i++) {
-        const spec = childSpecs[i];
-        const payload = {
-          ig_user_id: igUserId,
-          image_url: spec.image_url,
-          is_carousel_item: true,
-        };
-        if (spec.user_tags.length) payload.user_tags = spec.user_tags;
-        const out = await createMediaContainer(igAccount, payload, droppedTags);
-        const id = out?.response_data?.id || out?.data?.id || out?.id;
-        if (!id) throw new Error(`child ${i + 1} returned no id`);
-        childIds.push(String(id));
-      }
-
-      // Step 3 — parent carousel container carries the caption + ordered
-      // child ids.
-      const parent = await composioExecute("INSTAGRAM_CREATE_CAROUSEL_CONTAINER", igAccount, {
-        ig_user_id: igUserId,
-        caption,
-        children: childIds,
-      });
-      parentId = String(parent?.response_data?.id || parent?.data?.id || parent?.id || "");
-      if (!parentId) throw new Error("carousel container returned no id");
-    } catch (err) {
-      if (slides.length > IG_CAROUSEL_MAX) {
-        for (const t of tokens) IG_TMP_IMAGES.delete(t);
-        console.warn(`[ig publish] a ${slides.length}-slide carousel could not be created:`, err?.message || err);
-        return res.status(422).json({ error: "carousel_too_large", message: String(err?.message || err) });
-      }
-      throw err;
-    }
-
-    // Step 4 — publish. We poll (max 90s) in case any child is still
-    // being processed.
-    const published = await composioExecute("INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH", igAccount, {
-      ig_user_id: igUserId,
-      creation_id: parentId,
-      max_wait_seconds: 90,
-      poll_interval_seconds: 3,
-    });
-    const mediaId = String(published?.response_data?.id || published?.data?.id || published?.id || "");
-
-    // Best-effort permalink fetch — if this fails, we still return the
-    // success state, just without a link.
-    let permalink = null;
-    if (mediaId) {
-      try {
-        const media = await composioExecute("INSTAGRAM_GET_IG_MEDIA", igAccount, {
-          ig_media_id: mediaId,
-          fields: "permalink",
-        });
-        permalink = media?.response_data?.permalink || media?.data?.permalink || media?.permalink || null;
-      } catch (e) {
-        console.warn("[ig publish] permalink lookup failed:", e?.message || e);
-      }
-    }
-
-    // Optionally also post each slide as its own Story, with the same
-    // per-slide user_tags acting as mention stickers. Done AFTER the
-    // feed carousel succeeds so a Story failure never blocks the main
-    // post. We re-stage the images in tmp (the originals were cleared
-    // before they expired) because Meta's Story container needs the
-    // URL to still be live when it processes.
-    const storyResults = [];
-    if (alsoPostStory) {
-      for (let i = 0; i < slides.length; i++) {
-        const spec = slides[i];
-        const storyToken = makeIgTmpToken();
-        IG_TMP_IMAGES.set(storyToken, {
-          buf: base64JpegToBuffer(spec?.storyImageBase64 || spec?.imageBase64),
-          expiresAt: Date.now() + IG_TMP_TTL_MS,
-        });
-        try {
-          // Story container: same image_url + user_tags shape as a feed
-          // image, but media_type=STORIES and no is_carousel_item.
-          const container = await createMediaContainer(igAccount, {
-            ig_user_id: igUserId,
-            image_url: `${origin}/api/instagram/tmp-image/${storyToken}.jpg`,
-            media_type: "STORIES",
-            user_tags: Array.isArray(spec?.userTags) ? spec.userTags.slice(0, 20) : [],
-          }, droppedTags);
-          const containerId = String(container?.response_data?.id || container?.data?.id || container?.id || "");
-          if (!containerId) throw new Error("story container returned no id");
-          const publishedStory = await composioExecute("INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH", igAccount, {
-            ig_user_id: igUserId,
-            creation_id: containerId,
-            max_wait_seconds: 60,
-            poll_interval_seconds: 3,
-          });
-          const storyMediaId = String(publishedStory?.response_data?.id || publishedStory?.data?.id || publishedStory?.id || "");
-          storyResults.push({ ok: true, slideIndex: i, mediaId: storyMediaId });
-        } catch (storyErr) {
-          console.warn(`[ig publish] story slide ${i + 1} failed:`, storyErr?.message || storyErr);
-          storyResults.push({ ok: false, slideIndex: i, error: String(storyErr?.message || storyErr) });
-        } finally {
-          IG_TMP_IMAGES.delete(storyToken);
-        }
-      }
-    }
-
-    // Cleanup: tokens aren't needed once IG has actually ingested the
-    // images. We let them expire naturally too, but dropping them now
-    // means a leaked token is unreachable.
-    for (const t of tokens) IG_TMP_IMAGES.delete(t);
-
-    return res.json({ ok: true, mediaId, permalink, account: alias, stories: storyResults, droppedTags: [...droppedTags] });
+    return res.json({ ok: true, account: alias, ...out });
   } catch (err) {
+    if (err instanceof IgPublishError) {
+      return res.status(err.status).json({ error: err.code, message: err.message });
+    }
     console.error("[ig publish] error:", err);
     const status = err?.status && Number.isFinite(err.status) ? err.status : 500;
-    return res.status(status).json({
-      error: "publish_failed",
-      message: String(err?.message || err),
-    });
+    return res.status(status).json({ error: "publish_failed", message: String(err?.message || err) });
   }
 });
 
-// === INSTAGRAM PER-DAY SCHEDULER ====================================
+// === INSTAGRAM SCHEDULED POSTS ======================================
 //
-// Operator picks "📅 Schedule per day" in the publish modal. Each
-// slide gets queued here with a scheduled fire time (Fri 11AM, Sat 9AM,
-// Sun 9AM local). A minute-level cron walks the queue, fires anything
-// that's due, and marks it done. Store lives in data/igScheduled.json
-// so a server restart doesn't lose pending jobs.
+// "Schedule per day" queues ONE Instagram post per day (a carousel of that
+// day's slides) at the day's time. The queue lives in Postgres (igQueue.js) so
+// it survives redeploys, and the operator can see, move, post-now or cancel
+// every queued post (see the /api/instagram/scheduled routes below).
+//
+// A timer checks every 15 seconds and posts everything that is due, oldest
+// first, back to back. A post more than 90 minutes late (for example because
+// the server was down) is marked "missed" for the operator to decide on, not
+// posted blind.
 
-const IG_SCHEDULE_FILE = path.resolve(__dirname, "data/igScheduled.json");
-
-async function readIgScheduleStore() {
-  try {
-    const raw = await fs.readFile(IG_SCHEDULE_FILE, "utf8");
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr : [];
-  } catch { return []; }
+let igQueuePromise = null;
+function getIgQueue() {
+  if (!igQueuePromise) {
+    igQueuePromise = (async () => {
+      const pool = getPool();
+      const q = pool ? createSqlQueue((sql, params) => pool.query(sql, params)) : createMemoryQueue();
+      await q.init();
+      if (!q.durable) {
+        console.warn("[ig scheduler] DATABASE_URL isn't set — scheduled posts are kept in memory and are lost on restart.");
+      }
+      return q;
+    })().catch((err) => { igQueuePromise = null; throw err; });
+  }
+  return igQueuePromise;
 }
 
-async function writeIgScheduleStore(list) {
-  await fs.mkdir(path.dirname(IG_SCHEDULE_FILE), { recursive: true });
-  await fs.writeFile(IG_SCHEDULE_FILE, JSON.stringify(list, null, 2));
+// The scheduler has no request to read the public URL from, so it needs it
+// from the environment (IG_PUBLIC_ORIGIN) or Replit's dev domain.
+function igPublicOrigin() {
+  const explicit = (process.env.IG_PUBLIC_ORIGIN || "").trim().replace(/\/+$/, "");
+  if (explicit) return explicit;
+  const dev = (process.env.REPLIT_DEV_DOMAIN || "").trim();
+  return dev ? `https://${dev}` : "";
 }
 
-app.post("/api/instagram/schedule-slides", express.json({ limit: "64mb" }), async (req, res) => {
-  try {
-    if (!anyComposioKeyConfigured()) {
-      return res.status(503).json({ error: "not_configured", message: "Set COMPOSIO_API_KEY (and COMPOSIO_API_KEY_SECONDARY if using a second org) in Replit Secrets." });
-    }
-    const { accountAlias, caption: rawCaption, alsoPostStory, storyOnly, items } = req.body || {};
-    const alias = String(accountAlias || "").toLowerCase();
-    const igAccount = IG_ACCOUNT_IDS[alias];
-    if (!igAccount) return res.status(400).json({ error: "bad_account", message: `Unknown account alias "${accountAlias}".` });
-    if (!composioKeyForOrg(igAccount.org)) {
-      return res.status(503).json({ error: "org_not_configured", message: `Alias "${alias}" belongs to Composio org "${igAccount.org}" but its API key isn't set.` });
-    }
-    if (typeof rawCaption !== "string" || rawCaption.length > 2200) return res.status(400).json({ error: "bad_caption" });
-    const caption = cleanIgCaption(rawCaption);
-    if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: "bad_items", message: "Need at least one slide to schedule." });
+const IG_MIN_LEAD_MS = 5_000;
 
-    const current = await readIgScheduleStore();
-    const now = Date.now();
-    const newEntries = items.map((it) => ({
-      id: makeIgTmpToken(),
-      accountAlias: alias,
-      // Store the full {org, id} so the scheduler can route to the
-      // correct Composio key at fire time — the alias→igAccount
-      // config might be edited between queue time and fire time, but
-      // whatever was intended at schedule time wins.
-      igAccount,
-      caption,
-      alsoPostStory: !!alsoPostStory,
-      storyOnly: !!storyOnly,
-      day: it?.day || null,
-      imageBase64: String(it?.imageBase64 || ""),
-      storyImageBase64: String(it?.storyImageBase64 || ""),
-      userTags: Array.isArray(it?.userTags) ? it.userTags : [],
-      scheduledAt: Number.isFinite(it?.scheduledAt) && it.scheduledAt > 0
-        ? Math.max(it.scheduledAt, now + 60_000)  // minimum 60s out so
-                                                   // the cron can see it
-                                                   // before it fires; past-due
-                                                   // slides get +60s anyway
-        : now + 60_000,
-      immediate: !!it?.immediate,
-      status: "pending",
-      createdAt: new Date().toISOString(),
+// Queues posts and returns a summary of each. `posts` is
+// [{ day, label, scheduledAt, thumb, slides: [{ imageBase64, storyImageBase64, userTags }] }].
+async function queueIgPosts({ alias, igAccount, caption, alsoPostStory, storyOnly, posts }) {
+  const q = await getIgQueue();
+  const now = Date.now();
+  const queued = [];
+  for (const [idx, p] of posts.entries()) {
+    const slides = (p.slides || []).map((s) => ({
+      imageBase64: String(s?.imageBase64 || ""),
+      storyImageBase64: String(s?.storyImageBase64 || ""),
+      userTags: Array.isArray(s?.userTags) ? s.userTags.slice(0, 20) : [],
     }));
-    await writeIgScheduleStore([...current, ...newEntries]);
-    return res.json({
-      ok: true,
-      scheduled: newEntries.map((e) => ({
-        id: e.id, day: e.day, scheduledAt: e.scheduledAt, immediate: e.immediate,
-      })),
-    });
+    const wanted = Number(p.scheduledAt);
+    const scheduledAt = Math.max(Number.isFinite(wanted) ? wanted : now, now + IG_MIN_LEAD_MS);
+    const id = makeIgTmpToken();
+    await q.enqueue({
+      id, accountAlias: alias, igAccount, caption, alsoStory: !!alsoPostStory, storyOnly: !!storyOnly,
+      day: p.day || null, label: String(p.label || "").slice(0, 120), scheduledAt, slides,
+      thumb: String(p.thumb || "").slice(0, 60_000),
+    }, now + idx); // created_at breaks ties, so posts due together keep their order
+    queued.push({ id, day: p.day || null, label: p.label || "", scheduledAt, slideCount: slides.length, immediate: wanted <= now });
+  }
+  return { queued, durable: q.durable };
+}
+
+// Shared checks for the two queueing endpoints.
+function resolveIgAccountForQueue(body, res) {
+  if (!anyComposioKeyConfigured()) {
+    res.status(503).json({ error: "not_configured", message: "Set COMPOSIO_API_KEY (and COMPOSIO_API_KEY_SECONDARY if using a second org) in Replit Secrets." });
+    return null;
+  }
+  const alias = String(body?.accountAlias || "").toLowerCase();
+  const igAccount = IG_ACCOUNT_IDS[alias];
+  if (!igAccount) { res.status(400).json({ error: "bad_account", message: `Unknown account alias "${body?.accountAlias}".` }); return null; }
+  if (!composioKeyForOrg(igAccount.org)) {
+    res.status(503).json({ error: "org_not_configured", message: `Alias "${alias}" belongs to Composio org "${igAccount.org}" but its API key isn't set.` });
+    return null;
+  }
+  if (typeof body?.caption !== "string" || body.caption.length > 2200) {
+    res.status(400).json({ error: "bad_caption", message: "Caption must be ≤ 2,200 characters." });
+    return null;
+  }
+  return { alias, igAccount, caption: cleanIgCaption(body.caption) };
+}
+
+app.post("/api/instagram/schedule-posts", express.json({ limit: "64mb" }), async (req, res) => {
+  try {
+    const ctx = resolveIgAccountForQueue(req.body, res);
+    if (!ctx) return;
+    const { posts, alsoPostStory, storyOnly } = req.body || {};
+    if (!Array.isArray(posts) || posts.length < 1 || posts.length > 30) {
+      return res.status(400).json({ error: "bad_posts", message: "Need 1–30 posts to schedule." });
+    }
+    for (const p of posts) {
+      if (!Array.isArray(p?.slides) || p.slides.length < 1 || p.slides.length > IG_CAROUSEL_MAX) {
+        return res.status(400).json({ error: "bad_slides", message: `Each scheduled post needs 1–${IG_CAROUSEL_MAX} slides.` });
+      }
+    }
+    const out = await queueIgPosts({ ...ctx, alsoPostStory, storyOnly, posts });
+    return res.json({ ok: true, ...out });
   } catch (err) {
     console.error("[ig schedule] error:", err);
     return res.status(500).json({ error: "schedule_failed", message: String(err?.message || err) });
   }
 });
 
-app.get("/api/instagram/scheduled", async (_req, res) => {
-  const list = await readIgScheduleStore();
-  // Don't leak image bytes — those files can get huge and the
-  // response is just for status inspection in the UI.
-  res.json(list.map((e) => ({
-    id: e.id, accountAlias: e.accountAlias, day: e.day, scheduledAt: e.scheduledAt,
-    status: e.status, result: e.result || null, createdAt: e.createdAt,
-  })));
+// Older clients queue one post per slide. Same queue, one slide each.
+app.post("/api/instagram/schedule-slides", express.json({ limit: "64mb" }), async (req, res) => {
+  try {
+    const ctx = resolveIgAccountForQueue(req.body, res);
+    if (!ctx) return;
+    const { items, alsoPostStory, storyOnly } = req.body || {};
+    if (!Array.isArray(items) || !items.length) return res.status(400).json({ error: "bad_items", message: "Need at least one slide to schedule." });
+    const posts = items.map((it) => ({ day: it?.day || null, scheduledAt: it?.scheduledAt, slides: [it] }));
+    const out = await queueIgPosts({ ...ctx, alsoPostStory, storyOnly, posts });
+    return res.json({ ok: true, scheduled: out.queued, ...out });
+  } catch (err) {
+    console.error("[ig schedule] error:", err);
+    return res.status(500).json({ error: "schedule_failed", message: String(err?.message || err) });
+  }
 });
 
-// Scheduler tick — runs any pending entry whose scheduledAt has passed.
-// Fires one at a time to keep inside Composio's per-connection rate
-// limits. Server-public origin needs to be known at fire time; if the
-// request-time origin isn't stored (it isn't — scheduler has no req),
-// we fall back to env IG_PUBLIC_ORIGIN or the Replit deployment URL.
+// What's queued, without the slide images.
+app.get("/api/instagram/scheduled", async (_req, res) => {
+  try {
+    const q = await getIgQueue();
+    res.json({ items: await q.list({ limit: 200 }), serverTime: Date.now(), durable: q.durable });
+  } catch (err) {
+    res.status(500).json({ error: "list_failed", message: String(err?.message || err) });
+  }
+});
+
+const igNotOpen = (res) => res.status(409).json({
+  error: "not_open",
+  message: "That post can't be changed any more — it is posting now, already went out, or was already cancelled.",
+});
+
+// Declared before the :id routes so "cancel-all" isn't read as an id.
+app.post("/api/instagram/scheduled/cancel-all", async (_req, res) => {
+  try {
+    const q = await getIgQueue();
+    res.json({ ok: true, cancelled: await q.cancelAllPending() });
+  } catch (err) { res.status(500).json({ error: "cancel_failed", message: String(err?.message || err) }); }
+});
+
+app.post("/api/instagram/scheduled/:id/cancel", async (req, res) => {
+  try {
+    const q = await getIgQueue();
+    if (!(await q.cancel(String(req.params.id)))) return igNotOpen(res);
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: "cancel_failed", message: String(err?.message || err) }); }
+});
+
+app.post("/api/instagram/scheduled/:id/post-now", async (req, res) => {
+  try {
+    const q = await getIgQueue();
+    if (!(await q.postNow(String(req.params.id)))) return igNotOpen(res);
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: "post_now_failed", message: String(err?.message || err) }); }
+});
+
+app.patch("/api/instagram/scheduled/:id", express.json({ limit: "100kb" }), async (req, res) => {
+  try {
+    const when = Number(req.body?.scheduledAt);
+    if (!Number.isFinite(when) || when <= 0) return res.status(400).json({ error: "bad_time", message: "scheduledAt must be a time in milliseconds." });
+    const q = await getIgQueue();
+    if (!(await q.reschedule(String(req.params.id), Math.max(when, Date.now() + IG_MIN_LEAD_MS)))) return igNotOpen(res);
+    res.json({ ok: true });
+  } catch (err) { res.status(500).json({ error: "reschedule_failed", message: String(err?.message || err) }); }
+});
+
 let igSchedulerRunning = false;
-async function tickIgScheduler() {
+let igConfigWarnedAt = 0;
+
+async function fireIgPost(q, job) {
+  const lateSec = Math.round((Date.now() - job.scheduledAt) / 1000);
+  console.log(`[ig scheduler] posting ${job.id} (${job.day || "no day"}, ${job.slides.length} slide${job.slides.length === 1 ? "" : "s"}${job.storyOnly ? ", Stories only" : ""}) — due ${new Date(job.scheduledAt).toISOString()}, ${lateSec}s late`);
+  try {
+    if (!composioKeyForOrg(job.igAccount?.org)) throw new Error("No Composio key is set for this account — add it in Replit Secrets.");
+    const out = await publishPostNow({
+      igAccount: job.igAccount, slides: job.slides, caption: job.caption,
+      alsoPostStory: job.alsoStory, storyOnly: job.storyOnly, origin: igPublicOrigin(),
+    });
+    await q.finish(job.id, "posted", {
+      mediaId: out.mediaId || null, permalink: out.permalink || null, stories: out.stories || [],
+      droppedTags: out.droppedTags || [], postedAt: new Date().toISOString(),
+    });
+    console.log(`[ig scheduler] posted ${job.id}${out.permalink ? " → " + out.permalink : ""}`);
+  } catch (err) {
+    console.error(`[ig scheduler] ${job.id} failed:`, err?.message || err);
+    await q.finish(job.id, "failed", { error: String(err?.message || err), failedAt: new Date().toISOString() });
+  }
+}
+
+// Posts everything that's due, oldest first, back to back.
+async function runDueIgPosts() {
   if (igSchedulerRunning) return;
   igSchedulerRunning = true;
   try {
-    const list = await readIgScheduleStore();
-    const now = Date.now();
-    const due = list.find((e) => e.status === "pending" && e.scheduledAt <= now);
-    if (!due) return;
-    // Back-compat: entries queued before multi-org support stored
-    // `connectedAccountId` as a bare string. Migrate on read.
-    if (!due.igAccount && due.connectedAccountId) {
-      due.igAccount = { org: "primary", id: due.connectedAccountId };
-    }
-    if (!composioKeyForOrg(due.igAccount?.org)) return; // not configured
-    const origin = (process.env.IG_PUBLIC_ORIGIN || "").trim() || (
-      (process.env.REPLIT_DEV_DOMAIN || "").trim()
-        ? `https://${process.env.REPLIT_DEV_DOMAIN.trim()}`
-        : ""
-    );
-    if (!origin) {
-      console.warn("[ig scheduler] no IG_PUBLIC_ORIGIN — set it in Replit Secrets to your deployed URL (e.g. https://eventcalendarcge.replit.app)");
+    const q = await getIgQueue();
+    await q.recoverStuck();
+    // Without these nothing can post; leave due posts waiting (and say why,
+    // at most once a minute) instead of failing them.
+    if (!anyComposioKeyConfigured() || !igPublicOrigin()) {
+      if (Date.now() - igConfigWarnedAt > 60_000) {
+        igConfigWarnedAt = Date.now();
+        console.warn("[ig scheduler] not posting: set COMPOSIO_API_KEY and IG_PUBLIC_ORIGIN (your deployed URL) in Replit Secrets.");
+      }
       return;
     }
-    try {
-      const userInfo = await composioExecute("INSTAGRAM_GET_USER_INFO", due.igAccount, { ig_user_id: "me" });
-      const igUserId = String(userInfo?.response_data?.id || userInfo?.data?.id || userInfo?.id || "me");
-      const result = await publishSingleSlideToFeed({
-        slide: { imageBase64: due.imageBase64, storyImageBase64: due.storyImageBase64, userTags: due.userTags },
-        caption: due.caption,
-        igAccount: due.igAccount,
-        igUserId,
-        origin,
-        alsoPostStory: !!due.alsoPostStory,
-        storyOnly: !!due.storyOnly,
-      });
-      if (due.storyOnly && !(result.story && result.story.ok)) {
-        throw new Error(result.story?.error || "Story failed");
-      }
-      due.status = "posted";
-      due.result = {
-        mediaId: result.mediaId || null,
-        permalink: result.permalink || null,
-        story: result.story || null,
-        droppedTags: result.droppedTags || [],
-        postedAt: new Date().toISOString(),
-      };
-      // Drop the image bytes — they're taking up disk and we don't
-      // need them once the post is live.
-      due.imageBase64 = "";
-      due.storyImageBase64 = "";
-    } catch (err) {
-      console.error(`[ig scheduler] slide ${due.day || "?"} failed:`, err?.message || err);
-      due.status = "failed";
-      due.result = { error: String(err?.message || err), failedAt: new Date().toISOString() };
+    for (let i = 0; i < 25; i++) {
+      const job = await q.claimDue();
+      if (!job) break;
+      await fireIgPost(q, job);
     }
-    await writeIgScheduleStore(list);
   } catch (err) {
     console.error("[ig scheduler] tick error:", err);
   } finally {
@@ -3359,12 +3401,12 @@ async function tickIgScheduler() {
 }
 
 function initIgScheduler() {
-  const INTERVAL_MS = 60_000;
-  setInterval(() => { tickIgScheduler().catch(() => {}); }, INTERVAL_MS);
-  // Fire soon after boot so a server restart during a scheduled window
-  // doesn't make a job wait a whole minute.
-  setTimeout(() => { tickIgScheduler().catch(() => {}); }, 15_000);
-  console.log("[ig scheduler] armed — polls every 60s");
+  const interval = Number(process.env.IG_SCHEDULER_INTERVAL_MS) || 15_000;
+  setInterval(() => { runDueIgPosts().catch(() => {}); }, interval);
+  // Soon after boot, so a restart during a scheduled window doesn't wait a full tick.
+  setTimeout(() => { runDueIgPosts().catch(() => {}); }, 5_000);
+  getIgQueue().then((q) => q.purge()).catch((err) => console.warn("[ig scheduler] queue setup failed:", err?.message || err));
+  console.log(`[ig scheduler] armed — checks every ${Math.round(interval / 1000)}s`);
 }
 
 // === VITE MIDDLEWARE / STATIC ===

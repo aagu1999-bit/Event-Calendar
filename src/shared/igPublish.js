@@ -213,6 +213,50 @@ export function removeBlockedUserTags(tags, exclude = IG_PUBLISH_BLOCKLIST) {
   });
 }
 
+const DAY_NAMES = { Fri: "Friday", Sat: "Saturday", Sun: "Sunday" };
+
+// Turns the picked slides into the posts to queue.
+//   perDay   (default) one carousel per day at that day's time, so Friday's
+//            slides go up together, then Saturday's, then Sunday's. A day with
+//            more than `maxPerPost` slides becomes several carousels, 2 minutes
+//            apart.
+//   perSlide every slide is its own post, 1 minute apart within a day.
+// `scheduleFor(day)` supplies { scheduledAt, immediate } for a day.
+// Returns [{ day, label, scheduledAt, immediate, slides }] in posting order.
+export function planScheduledPosts({ slides, style = "perDay", maxPerPost = IG_CAROUSEL_MAX, scheduleFor }) {
+  const list = Array.isArray(slides) ? slides : [];
+  const groups = [];
+  if (style === "perSlide") {
+    for (const sl of list) groups.push({ day: sl.day || null, slides: [sl] });
+  } else {
+    const byDay = new Map();
+    for (const sl of list) {
+      const key = sl.day || "";
+      if (!byDay.has(key)) byDay.set(key, []);
+      byDay.get(key).push(sl);
+    }
+    for (const [key, group] of byDay) groups.push({ day: key || null, slides: group });
+  }
+  const posts = [];
+  const emittedForDay = new Map();
+  for (const g of groups) {
+    const base = scheduleFor(g.day) || { scheduledAt: Date.now(), immediate: true };
+    const dayName = DAY_NAMES[g.day] || g.day || "Posts";
+    const parts = style === "perSlide" ? [g.slides] : splitIntoCarousels(g.slides, maxPerPost);
+    parts.forEach((part, pi) => {
+      const n = emittedForDay.get(g.day || "") || 0;
+      emittedForDay.set(g.day || "", n + 1);
+      const offset = n * (style === "perSlide" ? 60_000 : 120_000);
+      const count = part.length;
+      const label = style === "perSlide"
+        ? `${dayName} · slide ${(part[0].slideIndex ?? 0) + 1}`
+        : `${dayName} · ${count} slide${count === 1 ? "" : "s"}${parts.length > 1 ? ` (part ${pi + 1} of ${parts.length})` : ""}`;
+      posts.push({ day: g.day, label, scheduledAt: base.scheduledAt + offset, immediate: !!base.immediate, slides: part });
+    });
+  }
+  return posts;
+}
+
 // Splits what an operator types into the tag box ("@a, b  @c") into handles.
 // Validation and the blocklist still happen in buildPublishPlan.
 export function parseHandleInput(text) {

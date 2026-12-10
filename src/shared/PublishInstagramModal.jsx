@@ -10,9 +10,12 @@ import {
   IG_CAROUSEL_MAX,
   IG_CAROUSEL_TRY_MAX,
   splitIntoCarousels,
+  planScheduledPosts,
 } from "./igPublish.js";
 import { stripBlockedIgMentions, hasBlockedIgMention } from "./blockedAccounts.js";
 import { makeStoryBlob } from "./storyImage.js";
+import { makeThumbDataUrl } from "./imageThumb.js";
+import { ScheduledPostsModal, countWaitingPosts } from "./ScheduledPostsModal.jsx";
 
 // Modal that publishes the finished weekend carousel to Instagram.
 //
@@ -92,6 +95,13 @@ export function PublishInstagramModal({
   const [slideChecked, setSlideChecked] = useState({});
   const [tagInputs, setTagInputs] = useState([]); // editable mode: text per slide
   const captionTouchedRef = useRef(false);
+  // "Schedule per day": one carousel per day, or every slide as its own post.
+  const [scheduleStyle, setScheduleStyle] = useState("perDay");
+  const [showScheduled, setShowScheduled] = useState(false);
+  const [waitingCount, setWaitingCount] = useState(0);
+  // Stop: asks the posting loop not to start the next post.
+  const stopRef = useRef(false);
+  const [stopping, setStopping] = useState(false);
 
   // The events (or bare handles) each slide starts with. Flyer/Media pass
   // handles directly; wrap them as {igHandle} so the same plan builder
@@ -111,6 +121,9 @@ export function PublishInstagramModal({
     setMsg(null);
     setBusy(false);
     setPostKind("feed");
+    setScheduleStyle("perDay");
+    setShowScheduled(false);
+    countWaitingPosts().then(setWaitingCount);
     setMode("now");
     // Every slide checked by default. Operator can uncheck what they
     // don't want to send.
@@ -224,6 +237,17 @@ export function PublishInstagramModal({
     [selectedIndices, carouselMax]
   );
 
+  // Schedule mode: the posts that will actually be queued, so the operator
+  // sees exactly what goes out when before committing.
+  const scheduledPlan = useMemo(() => {
+    if (mode !== "schedule") return [];
+    const slides = selectedIndices.map((i) => ({ slideIndex: i, day: Array.isArray(slideDays) ? slideDays[i] || null : null }));
+    return planScheduledPosts({
+      slides, style: storyOnly ? "perDay" : scheduleStyle,
+      scheduleFor: (day) => computeSlideSchedule({ day, friDate, now: new Date() }),
+    });
+  }, [mode, selectedIndices, slideDays, friDate, scheduleStyle, storyOnly]);
+
   // Stories carry no caption, so only feed posts need one.
   const captionBlocked = !storyOnly && (caption.length > 2200 || !caption.trim());
 
@@ -244,6 +268,8 @@ export function PublishInstagramModal({
       setMsg({ ok: false, text: "Pick at least one slide to schedule." });
       return;
     }
+    stopRef.current = false;
+    setStopping(false);
     setBusy(true);
     setMsg(null);
     try {
@@ -252,6 +278,7 @@ export function PublishInstagramModal({
       // would race on it.
       const selected = [];
       for (const i of selectedIndices) {
+        if (stopRef.current) { setMsg({ ok: true, text: "Stopped — nothing was posted." }); return; }
         const blob = await renderSlideToBlob(i);
         if (!blob) throw new Error(`slide ${i + 1} failed to render`);
         // Stories are 9:16, so they get their own image (the whole slide on a
@@ -269,24 +296,24 @@ export function PublishInstagramModal({
           imageBase64: storyOnly ? storyBase64 : feedBase64,
           storyImageBase64: storyOnly ? "" : storyBase64,
           userTags: plan.userTagsPerSlide[i] || [],
+          thumb: mode === "schedule" ? await makeThumbDataUrl(blob) : "",
           day: Array.isArray(slideDays) ? slideDays[i] || null : null,
         });
       }
 
       if (mode === "schedule") {
-        // Each selected slide posts as its own feed post at the
-        // auto-computed time for its day. Server queues, scheduler
-        // fires.
-        const items = selected.map((s, idx) => ({
-          slideIndex: s.slideIndex,
-          day: s.day,
-          imageBase64: s.imageBase64,
-          storyImageBase64: s.storyImageBase64,
-          userTags: s.userTags,
-          scheduledAt: schedules[s.slideIndex]?.scheduledAt || Date.now(),
-          immediate: !!schedules[s.slideIndex]?.immediate,
+        // Group the picked slides into posts (one carousel per day by default)
+        // and queue them. The server keeps them in the database and posts each
+        // at its time; the Scheduled posts screen can change or cancel them.
+        const planned = planScheduledPosts({
+          slides: selected, style: storyOnly ? "perDay" : scheduleStyle,
+          scheduleFor: (day) => computeSlideSchedule({ day, friDate, now: new Date() }),
+        });
+        const posts = planned.map((p) => ({
+          day: p.day, label: p.label, scheduledAt: p.scheduledAt, thumb: p.slides[0]?.thumb || "",
+          slides: p.slides.map((x) => ({ imageBase64: x.imageBase64, storyImageBase64: x.storyImageBase64, userTags: x.userTags })),
         }));
-        const res = await fetch("/api/instagram/schedule-slides", {
+        const res = await fetch("/api/instagram/schedule-posts", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -294,7 +321,7 @@ export function PublishInstagramModal({
             caption: stripBlockedIgMentions(caption),
             alsoPostStory,
             storyOnly,
-            items,
+            posts,
           }),
         });
         const text = await res.text();
@@ -304,15 +331,16 @@ export function PublishInstagramModal({
           const detail = data?.message || data?.error || text?.slice(0, 500) || `HTTP ${res.status}`;
           throw new Error(detail);
         }
-        const scheduledCount = Array.isArray(data?.scheduled) ? data.scheduled.length : 0;
-        const immediateCount = Array.isArray(data?.scheduled) ? data.scheduled.filter((x) => x.immediate).length : 0;
+        const queued = Array.isArray(data?.queued) ? data.queued : [];
+        const noun = storyOnly ? "Stories" : "slide";
         const parts = [];
-        parts.push(storyOnly
-          ? `${scheduledCount} Stor${scheduledCount === 1 ? "y" : "ies"} queued.`
-          : `${scheduledCount} slide${scheduledCount === 1 ? "" : "s"} queued.`);
-        if (immediateCount) parts.push(`${immediateCount} will fire within the minute (past-due).`);
-        if (alsoPostStory && !storyOnly) parts.push(`Each will ${scheduledCount === 1 ? "post" : "also post"} to Story.`);
-        setMsg({ ok: true, text: parts.join(" ") });
+        parts.push(`${queued.length} post${queued.length === 1 ? "" : "s"} scheduled: ${queued.map((x) => `${formatScheduleTime(x.scheduledAt)} (${x.slideCount} ${noun}${x.slideCount === 1 || storyOnly ? "" : "s"})`).join(" · ")}.`);
+        const dueNow = queued.filter((x) => x.immediate).length;
+        if (dueNow) parts.push(`${dueNow} ${dueNow === 1 ? "is" : "are"} already due and will go out within the minute.`);
+        if (data?.durable === false) parts.push("⚠ No database is connected, so these won't survive a server restart.");
+        parts.push("Open Scheduled posts to change or cancel any of them.");
+        setMsg({ ok: true, text: parts.join(" "), openScheduled: true });
+        countWaitingPosts().then(setWaitingCount);
       } else {
         // Immediate mode. A selection bigger than the carousel limit goes out
         // as several balanced carousels, in order. With one-carousel mode on,
@@ -323,7 +351,9 @@ export function PublishInstagramModal({
         let fellBackFrom = 0;
         const results = [];
         let failure = null;
+        let stopped = false;
         while (queue.length) {
+          if (stopRef.current) { stopped = true; break; }
           const group = queue.shift();
           try {
             const res = await fetch("/api/instagram/publish-carousel", {
@@ -364,6 +394,7 @@ export function PublishInstagramModal({
         }
         // Nothing went live: show the error like a normal failed post.
         if (failure && results.length === 0) throw new Error(failure.message);
+        if (stopped && results.length === 0) { setMsg({ ok: true, text: "Stopped — nothing was posted." }); return; }
 
         const storyCount = results.reduce((n, d) => n + (Array.isArray(d?.stories) ? d.stories.filter((s) => s?.ok).length : 0), 0);
         const storyFailed = results.reduce((n, d) => n + (Array.isArray(d?.stories) ? d.stories.filter((s) => !s?.ok).length : 0), 0);
@@ -392,6 +423,9 @@ export function PublishInstagramModal({
         if (dropped.length) {
           parts.push(`Skipped tags Instagram couldn't find: ${dropped.map((h) => `@${h}`).join(", ")} — fix those handles in the calendar.`);
         }
+        if (stopped) {
+          parts.push(`Stopped after ${results.length} of ${totalGroups} — the rest were not posted.`);
+        }
         if (failure) {
           parts.push(`${storyOnly ? "Stories batch" : "Carousel"} ${failure.index + 1} failed: ${failure.message} The ${results.length === 1 ? "first one is" : `first ${results.length} are`} already live, so don't re-post ${results.length === 1 ? "it" : "them"}.`);
         }
@@ -406,12 +440,14 @@ export function PublishInstagramModal({
       setMsg({ ok: false, text: String(err?.message || err) });
     } finally {
       setBusy(false);
+      setStopping(false);
     }
   };
 
   if (!open) return null;
 
   return (
+    <>
     <div
       onClick={onClose}
       style={{
@@ -431,11 +467,18 @@ export function PublishInstagramModal({
           <h2 style={{ margin: 0, fontSize: "1.05rem", letterSpacing: "0.5px" }}>
             📱 Post to Instagram
           </h2>
-          <button
-            onClick={onClose}
-            style={{ background: "none", border: "none", color: "rgba(245,240,232,0.5)", fontSize: "1.3rem", cursor: "pointer" }}
-            title="Close"
-          >×</button>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <button
+              onClick={() => setShowScheduled(true)}
+              title="See, change or cancel posts that are scheduled"
+              style={{ background: "rgba(99,179,237,0.12)", color: "#63B3ED", border: "1px solid rgba(99,179,237,0.4)", borderRadius: 4, padding: "4px 9px", fontSize: "0.68rem", fontWeight: 700, cursor: "pointer" }}
+            >📅 Scheduled{waitingCount > 0 ? ` (${waitingCount})` : ""}</button>
+            <button
+              onClick={onClose}
+              style={{ background: "none", border: "none", color: "rgba(245,240,232,0.5)", fontSize: "1.3rem", cursor: "pointer" }}
+              title="Close"
+            >×</button>
+          </div>
         </div>
 
         {/* Account picker */}
@@ -467,7 +510,7 @@ export function PublishInstagramModal({
         <div style={{ display: "flex", gap: 8, marginBottom: 14 }}>
           {[
             { key: "now", label: "📱 Post now (carousel)", title: "All picked slides post together as one feed carousel, immediately." },
-            { key: "schedule", label: "📅 Schedule per day", title: "Each picked slide posts as its OWN feed post on the matching day (Fri 11AM / Sat 9AM / Sun 9AM local)." },
+            { key: "schedule", label: "📅 Schedule per day", title: "Each day's slides post together as one carousel at that day's time (Fri 11AM / Sat 9AM / Sun 9AM local)." },
           ].map((opt) => (
             <button
               key={opt.key}
@@ -487,6 +530,41 @@ export function PublishInstagramModal({
             </button>
           ))}
         </div>
+        {mode === "schedule" && (<>
+          {!storyOnly && (
+            <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+              {[
+                { key: "perDay", label: "One post per day (carousel)" },
+                { key: "perSlide", label: "Every slide separately" },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setScheduleStyle(opt.key)}
+                  disabled={busy}
+                  style={{
+                    flex: 1, padding: "6px 6px", borderRadius: 4, fontSize: "0.66rem", fontWeight: 700, cursor: busy ? "wait" : "pointer",
+                    background: scheduleStyle === opt.key ? "rgba(52,211,153,0.15)" : "rgba(245,240,232,0.04)",
+                    color: scheduleStyle === opt.key ? "#34D399" : "rgba(245,240,232,0.7)",
+                    border: `1px solid ${scheduleStyle === opt.key ? "rgba(52,211,153,0.45)" : "rgba(245,240,232,0.1)"}`,
+                  }}
+                >{opt.label}</button>
+              ))}
+            </div>
+          )}
+          <div data-testid="schedule-plan" style={{ background: "#0e0e10", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 4, padding: "8px 10px", marginBottom: 14, fontSize: "0.7rem", lineHeight: 1.6 }}>
+            {scheduledPlan.length === 0
+              ? <em style={{ color: "rgba(245,240,232,0.4)" }}>Pick at least one slide.</em>
+              : scheduledPlan.map((p, i) => (
+                <div key={i} style={{ color: p.immediate ? "#FBBF24" : "rgba(245,240,232,0.85)" }}>
+                  <span style={{ color: p.immediate ? "#FBBF24" : "#34D399", fontWeight: 700 }}>
+                    {p.immediate ? "⚡ Right away" : `📅 ${formatScheduleTime(p.scheduledAt)}`}
+                  </span>
+                  {" — "}{p.label}{alsoPostStory && !storyOnly ? " + Stories" : ""}
+                </div>
+              ))}
+          </div>
+        </>)}
         </>)}
 
         {/* Tag + slide-picker plan. Each slide gets a checkbox so the
@@ -566,7 +644,7 @@ export function PublishInstagramModal({
           {mode === "now" && !storyOnly && selectedIndices.length === 1 && " Single-image feed post (not carousel)."}
           {storyOnly && " Stories only — nothing goes to the feed, and Stories don't carry a caption."}
           {mode === "now" && !storyOnly && carouselGroups.length > 1 && ` Instagram carousels hold ${carouselMax} slides${tryOneCarousel ? " in this mode" : ""}, so ${selectedIndices.length} slides post as ${carouselGroups.length} carousels (${carouselGroups.map((g) => g.length).join(" + ")}), one after another, with the same caption.`}
-          {mode === "schedule" && " Each picked slide posts as its own feed post at the time shown."}
+          {mode === "schedule" && " Posts go out at the times shown above; change or cancel them under Scheduled posts."}
         </div>
 
         {mode === "now" && !storyOnly && selectedIndices.length > IG_CAROUSEL_MAX && (
@@ -664,10 +742,27 @@ export function PublishInstagramModal({
                 </a>
               </div>
             ))}
+            {msg.openScheduled && (
+              <div style={{ marginTop: 6 }}>
+                <button onClick={() => setShowScheduled(true)} style={{ background: "none", border: "none", padding: 0, color: "#34D399", textDecoration: "underline", fontSize: "0.72rem", cursor: "pointer" }}>
+                  View scheduled posts →
+                </button>
+              </div>
+            )}
           </div>
         )}
 
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+          {busy && mode === "now" && (
+            <button
+              onClick={() => { stopRef.current = true; setStopping(true); }}
+              disabled={stopping}
+              title="Stops before the next post goes out. A post that is already being sent to Instagram can't be recalled."
+              style={{ padding: "8px 16px", background: "rgba(248,113,113,0.12)", color: "#F87171", border: "1px solid rgba(248,113,113,0.5)", borderRadius: 4, fontSize: "0.78rem", fontWeight: 700, cursor: stopping ? "wait" : "pointer" }}
+            >
+              {stopping ? "Stopping…" : "⏹ Stop"}
+            </button>
+          )}
           <button
             onClick={onClose}
             disabled={busy}
@@ -696,7 +791,7 @@ export function PublishInstagramModal({
               : mode === "schedule"
                 ? (storyOnly
                     ? `📅 Schedule ${selectedIndices.length} Stor${selectedIndices.length === 1 ? "y" : "ies"}`
-                    : `📅 Schedule ${selectedIndices.length} slide${selectedIndices.length === 1 ? "" : "s"}`)
+                    : `📅 Schedule ${scheduledPlan.length} post${scheduledPlan.length === 1 ? "" : "s"}`)
                 : storyOnly
                   ? `📱 Post ${selectedIndices.length} Stor${selectedIndices.length === 1 ? "y" : "ies"} now`
                 : selectedIndices.length === 1
@@ -708,6 +803,11 @@ export function PublishInstagramModal({
         </div>
       </div>
     </div>
+    <ScheduledPostsModal
+      open={showScheduled}
+      onClose={() => { setShowScheduled(false); countWaitingPosts().then(setWaitingCount); }}
+    />
+    </>
   );
 }
 
