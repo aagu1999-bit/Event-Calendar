@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseRejectedTagUsernames, createWithTagFallback, looksLikeTagError, parseHandleInput, splitIntoCarousels, removeBlockedUserTags } from "./igPublish.js";
+import { parseRejectedTagUsernames, createWithTagFallback, looksLikeTagError, parseHandleInput, splitIntoCarousels, removeBlockedUserTags, planScheduledPosts } from "./igPublish.js";
 
 // Fake container call: rejects any body whose tags include a handle in `bad`.
 // `named` controls whether the error names the offending users.
@@ -149,5 +149,42 @@ describe("removeBlockedUserTags", () => {
     assert.deepEqual(removeBlockedUserTags(t("a")), t("a"));
     assert.deepEqual(removeBlockedUserTags(undefined), []);
     assert.deepEqual(removeBlockedUserTags([null, {}]).length, 2);
+  });
+});
+
+describe("planScheduledPosts", () => {
+  const T = { Fri: 1000, Sat: 2000, Sun: 3000 };
+  const scheduleFor = (day) => ({ scheduledAt: T[day] ?? 500, immediate: !T[day] });
+  const sl = (day, i) => ({ slideIndex: i, day });
+  const make = (spec) => { let i = 0; return Object.entries(spec).flatMap(([day, n]) => Array.from({ length: n }, () => sl(day, i++))); };
+
+  it("makes one carousel per day at that day's time", () => {
+    const posts = planScheduledPosts({ slides: make({ Fri: 4, Sat: 6, Sun: 3 }), scheduleFor });
+    assert.deepEqual(posts.map((p) => [p.day, p.slides.length, p.scheduledAt]), [["Fri", 4, 1000], ["Sat", 6, 2000], ["Sun", 3, 3000]]);
+    assert.equal(posts[0].label, "Friday · 4 slides");
+  });
+  it("keeps slides in their original order within a post", () => {
+    const [fri] = planScheduledPosts({ slides: make({ Fri: 3 }), scheduleFor });
+    assert.deepEqual(fri.slides.map((x) => x.slideIndex), [0, 1, 2]);
+  });
+  it("splits a day with more than 10 slides into carousels two minutes apart", () => {
+    const posts = planScheduledPosts({ slides: make({ Sat: 13 }), scheduleFor });
+    assert.deepEqual(posts.map((p) => [p.slides.length, p.scheduledAt]), [[7, 2000], [6, 2000 + 120000]]);
+    assert.equal(posts[1].label, "Saturday · 6 slides (part 2 of 2)");
+  });
+  it("can post every slide separately, a minute apart within a day", () => {
+    const posts = planScheduledPosts({ slides: make({ Fri: 2, Sat: 1 }), style: "perSlide", scheduleFor });
+    assert.deepEqual(posts.map((p) => [p.day, p.scheduledAt]), [["Fri", 1000], ["Fri", 61000], ["Sat", 2000]]);
+    assert.equal(posts[1].label, "Friday · slide 2");
+  });
+  it("groups days in the order they first appear, even if interleaved", () => {
+    const slides = [sl("Sat", 0), sl("Fri", 1), sl("Sat", 2)];
+    const posts = planScheduledPosts({ slides, scheduleFor });
+    assert.deepEqual(posts.map((p) => [p.day, p.slides.map((x) => x.slideIndex)]), [["Sat", [0, 2]], ["Fri", [1]]]);
+  });
+  it("posts a slide with no day straight away", () => {
+    const [p] = planScheduledPosts({ slides: [sl(null, 0)], scheduleFor });
+    assert.equal(p.immediate, true);
+    assert.equal(p.label, "Posts · 1 slide");
   });
 });
