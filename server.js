@@ -2954,7 +2954,8 @@ async function publishSingleSlideToFeed({
   if (alsoPostStory || storyOnly) {
     const storyToken = makeIgTmpToken();
     IG_TMP_IMAGES.set(storyToken, {
-      buf: base64JpegToBuffer(slide?.imageBase64),
+      // A 9:16 Story image when the client made one; the feed image otherwise.
+      buf: base64JpegToBuffer(slide?.storyImageBase64 || slide?.imageBase64),
       expiresAt: Date.now() + IG_TMP_TTL_MS,
     });
     try {
@@ -3152,7 +3153,7 @@ app.post("/api/instagram/publish-carousel", express.json({ limit: "64mb" }), asy
         const spec = slides[i];
         const storyToken = makeIgTmpToken();
         IG_TMP_IMAGES.set(storyToken, {
-          buf: base64JpegToBuffer(spec?.imageBase64),
+          buf: base64JpegToBuffer(spec?.storyImageBase64 || spec?.imageBase64),
           expiresAt: Date.now() + IG_TMP_TTL_MS,
         });
         try {
@@ -3222,7 +3223,7 @@ async function writeIgScheduleStore(list) {
   await fs.writeFile(IG_SCHEDULE_FILE, JSON.stringify(list, null, 2));
 }
 
-app.post("/api/instagram/schedule-slides", express.json({ limit: "48mb" }), async (req, res) => {
+app.post("/api/instagram/schedule-slides", express.json({ limit: "64mb" }), async (req, res) => {
   try {
     if (!anyComposioKeyConfigured()) {
       return res.status(503).json({ error: "not_configured", message: "Set COMPOSIO_API_KEY (and COMPOSIO_API_KEY_SECONDARY if using a second org) in Replit Secrets." });
@@ -3253,6 +3254,7 @@ app.post("/api/instagram/schedule-slides", express.json({ limit: "48mb" }), asyn
       storyOnly: !!storyOnly,
       day: it?.day || null,
       imageBase64: String(it?.imageBase64 || ""),
+      storyImageBase64: String(it?.storyImageBase64 || ""),
       userTags: Array.isArray(it?.userTags) ? it.userTags : [],
       scheduledAt: Number.isFinite(it?.scheduledAt) && it.scheduledAt > 0
         ? Math.max(it.scheduledAt, now + 60_000)  // minimum 60s out so
@@ -3320,7 +3322,7 @@ async function tickIgScheduler() {
       const userInfo = await composioExecute("INSTAGRAM_GET_USER_INFO", due.igAccount, { ig_user_id: "me" });
       const igUserId = String(userInfo?.response_data?.id || userInfo?.data?.id || userInfo?.id || "me");
       const result = await publishSingleSlideToFeed({
-        slide: { imageBase64: due.imageBase64, userTags: due.userTags },
+        slide: { imageBase64: due.imageBase64, storyImageBase64: due.storyImageBase64, userTags: due.userTags },
         caption: due.caption,
         igAccount: due.igAccount,
         igUserId,
@@ -3342,6 +3344,7 @@ async function tickIgScheduler() {
       // Drop the image bytes — they're taking up disk and we don't
       // need them once the post is live.
       due.imageBase64 = "";
+      due.storyImageBase64 = "";
     } catch (err) {
       console.error(`[ig scheduler] slide ${due.day || "?"} failed:`, err?.message || err);
       due.status = "failed";
