@@ -131,9 +131,19 @@ export function friDateToLocalMidnight(friDateStr, now = new Date()) {
 // immediate    : true when scheduledAt is already in the past — scheduler
 //                should run it ASAP rather than wait 7 days for the next
 //                occurrence of that weekday.
-export function computeSlideSchedule({ day, friDate, now = new Date() }) {
+// "HH:MM" (24h, from <input type="time">) → { hour, minute } or null.
+export function parseClockInput(text) {
+  const m = String(text || "").match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const hour = +m[1], minute = +m[2];
+  return hour <= 23 && minute <= 59 ? { hour, minute } : null;
+}
+
+// `time` ({hour, minute}) overrides the default time of day for that day.
+export function computeSlideSchedule({ day, friDate, now = new Date(), time = null }) {
   const dayKey = String(day || "").trim().slice(0, 3);
-  const def = SLIDE_SCHEDULE_DEFAULTS[dayKey.charAt(0).toUpperCase() + dayKey.slice(1).toLowerCase()];
+  const baseDef = SLIDE_SCHEDULE_DEFAULTS[dayKey.charAt(0).toUpperCase() + dayKey.slice(1).toLowerCase()];
+  const def = baseDef && time ? { ...baseDef, hour: time.hour, minute: time.minute } : baseDef;
   if (!def) return { scheduledAt: now.getTime(), immediate: true, invalid: true };
   const friMidnight = friDateToLocalMidnight(friDate, now);
   if (!friMidnight) return { scheduledAt: now.getTime(), immediate: true, invalid: true };
@@ -223,7 +233,10 @@ const DAY_NAMES = { Fri: "Friday", Sat: "Saturday", Sun: "Sunday" };
 //   perSlide every slide is its own post, 1 minute apart within a day.
 // `scheduleFor(day)` supplies { scheduledAt, immediate } for a day.
 // Returns [{ day, label, scheduledAt, immediate, slides }] in posting order.
-export function planScheduledPosts({ slides, style = "perDay", maxPerPost = IG_CAROUSEL_MAX, scheduleFor }) {
+// storyScheduleFor (optional): when given, each feed post is followed by a
+// separate Stories-only post at that time instead of posting the Stories right
+// after the feed post. Stories at the same minute as the feed stay combined.
+export function planScheduledPosts({ slides, style = "perDay", maxPerPost = IG_CAROUSEL_MAX, scheduleFor, storyScheduleFor = null }) {
   const list = Array.isArray(slides) ? slides : [];
   const groups = [];
   if (style === "perSlide") {
@@ -251,7 +264,16 @@ export function planScheduledPosts({ slides, style = "perDay", maxPerPost = IG_C
       const label = style === "perSlide"
         ? `${dayName} · slide ${(part[0].slideIndex ?? 0) + 1}`
         : `${dayName} · ${count} slide${count === 1 ? "" : "s"}${parts.length > 1 ? ` (part ${pi + 1} of ${parts.length})` : ""}`;
-      posts.push({ day: g.day, label, scheduledAt: base.scheduledAt + offset, immediate: !!base.immediate, slides: part });
+      const feedAt = base.scheduledAt + offset;
+      const story = storyScheduleFor ? (storyScheduleFor(g.day) || { scheduledAt: Date.now(), immediate: true }) : null;
+      const sameTime = story && Math.abs(story.scheduledAt + offset - feedAt) < 60_000;
+      if (story && !sameTime) {
+        posts.push({ day: g.day, label, scheduledAt: feedAt, immediate: !!base.immediate, slides: part, alsoStory: false, storyOnly: false });
+        const sLabel = `${dayName} · Stories (${count})${parts.length > 1 ? ` (part ${pi + 1} of ${parts.length})` : ""}`;
+        posts.push({ day: g.day, label: sLabel, scheduledAt: story.scheduledAt + offset, immediate: !!story.immediate, slides: part, alsoStory: true, storyOnly: true });
+      } else {
+        posts.push({ day: g.day, label, scheduledAt: feedAt, immediate: !!base.immediate, slides: part });
+      }
     });
   }
   return posts;

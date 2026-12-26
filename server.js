@@ -3250,7 +3250,8 @@ async function queueIgPosts({ alias, igAccount, caption, alsoPostStory, storyOnl
     const scheduledAt = Math.max(Number.isFinite(wanted) ? wanted : now, now + IG_MIN_LEAD_MS);
     const id = makeIgTmpToken();
     await q.enqueue({
-      id, accountAlias: alias, igAccount, caption, alsoStory: !!alsoPostStory, storyOnly: !!storyOnly,
+      id, accountAlias: alias, igAccount, caption, alsoStory: typeof p.alsoStory === "boolean" ? p.alsoStory : !!alsoPostStory,
+      storyOnly: typeof p.storyOnly === "boolean" ? p.storyOnly : !!storyOnly,
       day: p.day || null, label: String(p.label || "").slice(0, 120), scheduledAt, slides,
       thumb: String(p.thumb || "").slice(0, 60_000),
     }, now + idx); // created_at breaks ties, so posts due together keep their order

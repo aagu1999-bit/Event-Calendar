@@ -5,6 +5,8 @@ import {
   buildPublishPlan,
   collectHandlesFromEvents,
   computeSlideSchedule,
+  parseClockInput,
+  SLIDE_SCHEDULE_DEFAULTS,
   formatScheduleTime,
   parseHandleInput,
   IG_CAROUSEL_MAX,
@@ -97,6 +99,33 @@ export function PublishInstagramModal({
   const captionTouchedRef = useRef(false);
   // "Schedule per day": one carousel per day, or every slide as its own post.
   const [scheduleStyle, setScheduleStyle] = useState("perDay");
+  // Time of day for each weekend day, separately for the feed post and the
+  // Stories. Remembered in this browser so you don't retype them every week.
+  const TIMES_KEY = "cge_ig_post_times_v1";
+  const defaultTimes = () => {
+    const t = {};
+    for (const [d, v] of Object.entries(SLIDE_SCHEDULE_DEFAULTS)) t[d] = `${String(v.hour).padStart(2, "0")}:${String(v.minute).padStart(2, "0")}`;
+    return t;
+  };
+  const [feedTimes, setFeedTimes] = useState(() => {
+    try { return { ...defaultTimes(), ...(JSON.parse(localStorage.getItem(TIMES_KEY) || "{}").feed || {}) }; } catch { return defaultTimes(); }
+  });
+  const [storyTimes, setStoryTimes] = useState(() => {
+    try { return { ...defaultTimes(), ...(JSON.parse(localStorage.getItem(TIMES_KEY) || "{}").story || {}) }; } catch { return defaultTimes(); }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(TIMES_KEY, JSON.stringify({ feed: feedTimes, story: storyTimes })); } catch { /* ignore */ }
+  }, [feedTimes, storyTimes]);
+  // One place that turns picked slides into queued posts, so the preview and
+  // the real queueing can never disagree.
+  const buildSchedulePlan = (slides) => {
+    const when = (times) => (day) => computeSlideSchedule({ day, friDate, now: new Date(), time: parseClockInput(times[String(day || "").slice(0, 3)]) });
+    return planScheduledPosts({
+      slides, style: storyOnly ? "perDay" : scheduleStyle,
+      scheduleFor: when(storyOnly ? storyTimes : feedTimes),
+      storyScheduleFor: alsoPostStory && !storyOnly ? when(storyTimes) : null,
+    });
+  };
   const [showScheduled, setShowScheduled] = useState(false);
   const [waitingCount, setWaitingCount] = useState(0);
   // Stop: asks the posting loop not to start the next post.
@@ -242,11 +271,15 @@ export function PublishInstagramModal({
   const scheduledPlan = useMemo(() => {
     if (mode !== "schedule") return [];
     const slides = selectedIndices.map((i) => ({ slideIndex: i, day: Array.isArray(slideDays) ? slideDays[i] || null : null }));
-    return planScheduledPosts({
-      slides, style: storyOnly ? "perDay" : scheduleStyle,
-      scheduleFor: (day) => computeSlideSchedule({ day, friDate, now: new Date() }),
-    });
-  }, [mode, selectedIndices, slideDays, friDate, scheduleStyle, storyOnly]);
+    return buildSchedulePlan(slides);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, selectedIndices, slideDays, friDate, scheduleStyle, storyOnly, alsoPostStory, feedTimes, storyTimes]);
+
+  // Days in the picked slides, in weekend order, for the time pickers.
+  const scheduleDays = useMemo(() => {
+    const seen = new Set(selectedIndices.map((i) => String((Array.isArray(slideDays) ? slideDays[i] : "") || "").slice(0, 3)));
+    return ["Fri", "Sat", "Sun"].filter((d) => seen.has(d));
+  }, [selectedIndices, slideDays]);
 
   // Stories carry no caption, so only feed posts need one.
   const captionBlocked = !storyOnly && (caption.length > 2200 || !caption.trim());
@@ -305,12 +338,10 @@ export function PublishInstagramModal({
         // Group the picked slides into posts (one carousel per day by default)
         // and queue them. The server keeps them in the database and posts each
         // at its time; the Scheduled posts screen can change or cancel them.
-        const planned = planScheduledPosts({
-          slides: selected, style: storyOnly ? "perDay" : scheduleStyle,
-          scheduleFor: (day) => computeSlideSchedule({ day, friDate, now: new Date() }),
-        });
+        const planned = buildSchedulePlan(selected);
         const posts = planned.map((p) => ({
           day: p.day, label: p.label, scheduledAt: p.scheduledAt, thumb: p.slides[0]?.thumb || "",
+          ...(typeof p.storyOnly === "boolean" ? { alsoStory: p.alsoStory, storyOnly: p.storyOnly } : {}),
           slides: p.slides.map((x) => ({ imageBase64: x.imageBase64, storyImageBase64: x.storyImageBase64, userTags: x.userTags })),
         }));
         const res = await fetch("/api/instagram/schedule-posts", {
@@ -552,6 +583,28 @@ export function PublishInstagramModal({
               ))}
             </div>
           )}
+          {scheduleDays.length > 0 && (
+            <div data-testid="time-pickers" style={{ display: "grid", gridTemplateColumns: `auto ${storyOnly ? "" : "1fr"} ${alsoPostStory ? "1fr" : ""}`, gap: "6px 10px", alignItems: "center", marginBottom: 8, fontSize: "0.68rem", color: "rgba(245,240,232,0.75)" }}>
+              <span />
+              {!storyOnly && <span style={{ fontWeight: 700, color: "#34D399" }}>Feed post time</span>}
+              {alsoPostStory && <span style={{ fontWeight: 700, color: "#F472B6" }}>Story time</span>}
+              {scheduleDays.map((d) => (
+                <div key={d} style={{ display: "contents" }}>
+                  <span style={{ fontWeight: 700 }}>{d}</span>
+                  {!storyOnly && (
+                    <input type="time" aria-label={`${d} feed time`} data-testid={`feed-time-${d}`} value={feedTimes[d] || ""} disabled={busy}
+                      onChange={(e) => setFeedTimes((t) => ({ ...t, [d]: e.target.value }))}
+                      style={{ background: "#0e0e10", color: "#F5F0E8", border: "1px solid rgba(245,240,232,0.15)", borderRadius: 4, padding: "4px 6px", fontSize: "0.72rem" }} />
+                  )}
+                  {alsoPostStory && (
+                    <input type="time" aria-label={`${d} story time`} data-testid={`story-time-${d}`} value={storyTimes[d] || ""} disabled={busy}
+                      onChange={(e) => setStoryTimes((t) => ({ ...t, [d]: e.target.value }))}
+                      style={{ background: "#0e0e10", color: "#F5F0E8", border: "1px solid rgba(245,240,232,0.15)", borderRadius: 4, padding: "4px 6px", fontSize: "0.72rem" }} />
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
           <div data-testid="schedule-plan" style={{ background: "#0e0e10", border: "1px solid rgba(52,211,153,0.25)", borderRadius: 4, padding: "8px 10px", marginBottom: 14, fontSize: "0.7rem", lineHeight: 1.6 }}>
             {scheduledPlan.length === 0
               ? <em style={{ color: "rgba(245,240,232,0.4)" }}>Pick at least one slide.</em>
@@ -560,7 +613,7 @@ export function PublishInstagramModal({
                   <span style={{ color: p.immediate ? "#FBBF24" : "#34D399", fontWeight: 700 }}>
                     {p.immediate ? "⚡ Right away" : `📅 ${formatScheduleTime(p.scheduledAt)}`}
                   </span>
-                  {" — "}{p.label}{alsoPostStory && !storyOnly ? " + Stories" : ""}
+                  {" — "}{p.label}{alsoPostStory && !storyOnly && typeof p.storyOnly !== "boolean" ? " + Stories" : ""}
                 </div>
               ))}
           </div>
