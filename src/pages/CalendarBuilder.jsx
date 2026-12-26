@@ -15,12 +15,12 @@ import { isBlockedIgHandle, stripBlockedIgLinks } from "../shared/blockedAccount
 
 // ==================== COLOR SYSTEM ====================
 const COLORS = {
-  purple: { name: "Purple", hex: "#7C3AED", light: false, accent: "#C084FC", rowBg: "rgba(0,0,0,0.42)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.75)", timeFill: "#FFFFFF", spotR: 255, spotG: 255, spotB: 255, spotA: 0.50 },
-  gold:   { name: "Gold",   hex: "#D4943A", light: true,  accent: "#D4943A", rowBg: "rgba(0,0,0,0.86)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.75)", timeFill: "#D4943A", spotR: 255, spotG: 255, spotB: 255, spotA: 0.55 },
-  wine:   { name: "Wine",   hex: "#BE3A34", light: false, accent: "#FB7185", rowBg: "rgba(0,0,0,0.47)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.75)", timeFill: "#FFFFFF", spotR: 255, spotG: 255, spotB: 255, spotA: 0.50 },
-  emerald:{ name: "Emerald",hex: "#059669", light: false, accent: "#34D399", rowBg: "rgba(0,0,0,0.47)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.75)", timeFill: "#FFFFFF", spotR: 255, spotG: 255, spotB: 255, spotA: 0.50 },
-  yellow: { name: "Yellow", hex: "#EAB308", light: true,  accent: "#EAB308", rowBg: "rgba(0,0,0,0.88)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.75)", timeFill: "#EAB308", spotR: 255, spotG: 255, spotB: 255, spotA: 0.55 },
-  black:  { name: "Black",  hex: "#000000", light: false, accent: "#E5BC4F", rowBg: "rgba(0,0,0,0.45)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.75)", timeFill: "#E5BC4F", spotR: 229, spotG: 188, spotB: 79, spotA: 0.45 },
+  purple: { name: "Purple", hex: "#7C3AED", light: false, accent: "#C084FC", rowBg: "rgba(0,0,0,0.42)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.96)", timeFill: "#FFFFFF", spotR: 255, spotG: 255, spotB: 255, spotA: 0.50 },
+  gold:   { name: "Gold",   hex: "#D4943A", light: true,  accent: "#D4943A", rowBg: "rgba(0,0,0,0.86)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.96)", timeFill: "#D4943A", spotR: 255, spotG: 255, spotB: 255, spotA: 0.55 },
+  wine:   { name: "Wine",   hex: "#BE3A34", light: false, accent: "#FB7185", rowBg: "rgba(0,0,0,0.47)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.96)", timeFill: "#FFFFFF", spotR: 255, spotG: 255, spotB: 255, spotA: 0.50 },
+  emerald:{ name: "Emerald",hex: "#059669", light: false, accent: "#34D399", rowBg: "rgba(0,0,0,0.47)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.96)", timeFill: "#FFFFFF", spotR: 255, spotG: 255, spotB: 255, spotA: 0.50 },
+  yellow: { name: "Yellow", hex: "#EAB308", light: true,  accent: "#EAB308", rowBg: "rgba(0,0,0,0.88)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.96)", timeFill: "#EAB308", spotR: 255, spotG: 255, spotB: 255, spotA: 0.55 },
+  black:  { name: "Black",  hex: "#000000", light: false, accent: "#E5BC4F", rowBg: "rgba(0,0,0,0.45)", textMain: "#FFFFFF", textSub: "rgba(255,255,255,0.96)", timeFill: "#E5BC4F", spotR: 229, spotG: 188, spotB: 79, spotA: 0.45 },
 };
 
 // ==================== EMOJI MAPPING ====================
@@ -423,14 +423,14 @@ function renderCal(canvas, events, cfg) {
 
     // "NJ WEEKEND EVENTS" right
     ctx.font = `700 ${16 * s}px 'DM Sans',sans-serif`;
-    ctx.fillStyle = isLight ? "rgba(0,0,0,0.40)" : "rgba(255,255,255,0.40)";
+    ctx.fillStyle = isLight ? "rgba(0,0,0,0.65)" : "rgba(255,255,255,0.90)";
     ctx.textAlign = "right";
     ctx.fillText("NJ WEEKEND EVENTS", W - px, miniH / 2 - 10 * s);
 
     // Page indicator right
     if (totalPages > 1) {
       ctx.font = `400 ${18 * s}px 'DM Sans',sans-serif`;
-      ctx.fillStyle = isLight ? "rgba(0,0,0,0.25)" : "rgba(255,255,255,0.25)";
+      ctx.fillStyle = isLight ? "rgba(0,0,0,0.55)" : "rgba(255,255,255,0.75)";
       ctx.fillText(`${pageIdx + 1}/${totalPages}`, W - px, miniH / 2 + 10 * s);
     }
     ctx.textAlign = "left";
@@ -518,7 +518,7 @@ function renderCal(canvas, events, cfg) {
     // Page indicator
     if (totalPages > 1) {
       ctx.font = `400 ${24 * s}px 'DM Sans',sans-serif`;
-      ctx.fillStyle = isLight ? "rgba(0,0,0,0.30)" : "rgba(255,255,255,0.30)";
+      ctx.fillStyle = isLight ? "rgba(0,0,0,0.55)" : "rgba(255,255,255,0.75)";
       ctx.textAlign = "right";
       ctx.fillText(`${pageIdx + 1}/${totalPages}`, W - px, 28 * s);
       ctx.textAlign = "left";
@@ -661,9 +661,9 @@ function renderCal(canvas, events, cfg) {
 
       // Venue · City — ALWAYS WHITE (rows are always dark)
       ctx.font = `400 ${26 * s}px 'DM Sans',sans-serif`;
-      ctx.fillStyle = "rgba(255,255,255,0.75)";
-      let venueStr = ev.venue;
-      if (ev.area) venueStr += ` · ${ev.area}`;
+      ctx.fillStyle = "rgba(255,255,255,0.97)";
+      let venueStr = String(ev.venue || "").toUpperCase();
+      if (ev.area) venueStr += ` · ${String(ev.area).toUpperCase()}`;
       ctx.fillText(venueStr, nameX, cY + (ev.featured ? 16 : 14) * s);
 
       // Time — BIGGER, PURE WHITE/BLACK
@@ -702,7 +702,7 @@ function renderCal(canvas, events, cfg) {
 
   // Website — BOLDER, MORE VISIBLE
   ctx.font = `600 ${22 * s}px 'DM Sans',sans-serif`;
-  ctx.fillStyle = isLight ? "rgba(0,0,0,0.55)" : "rgba(255,255,255,0.60)";
+  ctx.fillStyle = isLight ? "rgba(0,0,0,0.75)" : "rgba(255,255,255,0.92)";
   ctx.textAlign = "right";
   ctx.fillText("centralgroupevents.com", W - px, footerY + footerH / 2);
   ctx.textAlign = "left";
@@ -711,7 +711,7 @@ function renderCal(canvas, events, cfg) {
   // Swipe indicator (below footer text)
   if (pageIdx < totalPages - 1 && totalPages > 1) {
     ctx.font = `400 ${18 * s}px 'DM Sans',sans-serif`;
-    ctx.fillStyle = isLight ? "rgba(0,0,0,0.20)" : "rgba(255,255,255,0.20)";
+    ctx.fillStyle = isLight ? "rgba(0,0,0,0.50)" : "rgba(255,255,255,0.70)";
     ctx.textAlign = "center";
     ctx.fillText("Swipe for more →", W / 2, footerY + footerH / 2 + 18 * s);
     ctx.textAlign = "left";
@@ -874,7 +874,7 @@ function renderPreview(canvas, pageEvents, cfg) {
 
     if (totalPages > 1) {
       ctx.font = `400 ${18 * s}px 'DM Sans',sans-serif`;
-      ctx.fillStyle = "rgba(255,255,255,0.30)";
+      ctx.fillStyle = "rgba(255,255,255,0.75)";
       ctx.textAlign = "right";
       ctx.fillText(`${pageIdx + 1}/${totalPages}`, W - px, miniH / 2);
       ctx.textAlign = "left";
@@ -927,7 +927,7 @@ function renderPreview(canvas, pageEvents, cfg) {
 
     if (totalPages > 1) {
       ctx.font = `400 ${22 * s}px 'DM Sans',sans-serif`;
-      ctx.fillStyle = "rgba(255,255,255,0.25)";
+      ctx.fillStyle = "rgba(255,255,255,0.75)";
       ctx.textAlign = "right";
       ctx.fillText(`${pageIdx + 1}/${totalPages}`, W - px, 24 * s);
       ctx.textAlign = "left";
@@ -1009,8 +1009,8 @@ function renderPreview(canvas, pageEvents, cfg) {
     const nameLines = wrapEventText(ctx, (ev.name || "").toUpperCase(), maxNmW, 3);
 
     ctx.font = `400 ${venueFontSize * s}px 'DM Sans',sans-serif`;
-    let venueStr = ev.venue || "";
-    if (ev.area) venueStr += ` · ${ev.area}`;
+    let venueStr = String(ev.venue || "").toUpperCase();
+    if (ev.area) venueStr += ` · ${String(ev.area).toUpperCase()}`;
     const venueLines = wrapEventText(ctx, venueStr, maxNmW, 3);
 
     // Vertical layout — pad-top → name lines → gap → venue lines → pad-bottom
@@ -1050,7 +1050,7 @@ function renderPreview(canvas, pageEvents, cfg) {
 
     // Venue · City lines
     ctx.font = `400 ${venueFontSize * s}px 'DM Sans',sans-serif`;
-    ctx.fillStyle = bgImage ? "rgba(255,255,255,0.60)" : (isLight ? "rgba(0,0,0,0.50)" : "rgba(255,255,255,0.55)");
+    ctx.fillStyle = bgImage ? "rgba(255,255,255,0.97)" : (isLight ? "rgba(0,0,0,0.72)" : "rgba(255,255,255,0.95)");
     const venueStartY = rowY + PAD_TOP + nameLines.length * nameLH + PAD_MID;
     venueLines.forEach((line, i) => {
       ctx.fillText(line, colX + 34 * s, venueStartY + i * venueLH);
@@ -1073,7 +1073,7 @@ function renderPreview(canvas, pageEvents, cfg) {
   ctx.fillText("CENTRAL GROUP EVENTS", px, footerY + footerH / 2);
 
   ctx.font = `600 ${18 * s}px 'DM Sans',sans-serif`;
-  ctx.fillStyle = "rgba(255,255,255,0.45)";
+  ctx.fillStyle = "rgba(255,255,255,0.88)";
   ctx.textAlign = "right";
   ctx.fillText("Full calendar Friday", W - px, footerY + footerH / 2);
   ctx.textAlign = "left";
