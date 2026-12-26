@@ -47,6 +47,12 @@ const BG_COLORS = {
 // so non-1:1 exports place the rendered slide centered inside a taller
 // canvas with the current bg color filling the bars (matches Instagram's
 // own carousel display for 4:5 and lets 9:16 Reel/Story crops land cleanly).
+// Slide types that draw straight into the export frame (photo, shading,
+// watermark, page counter all at the real aspect). Anything not listed here
+// is drawn as a 1080 square and centered by wrapForExport, which leaves the
+// shading and watermark trapped in the middle square.
+const RATIO_AWARE_TYPES = new Set(["cover", "list", "stat", "text", "news", "cta", "features", "photo", "spotlight", "countdown", "savedate", "savedates", "vibe", "scene", "poster", "press"]);
+
 const EXPORT_RATIOS = {
   "1:1":  { w: 1080, h: 1080, label: "1:1 · Square" },
   "4:5":  { w: 1080, h: 1350, label: "4:5 · IG Post" },
@@ -4244,7 +4250,7 @@ export default function MediaTool() {
      // trapped in the centered 1080² square while the bled top/bottom bars only
      // got wrapForExport's light 0.32 wash — the "shading isn't applied all
      // throughout" bug (bright strips above/below the darkened center).
-     const RATIO_AWARE_MODES = new Set(["cover", "spotlight", "photo", "news", "poster", "press", "features", "countdown"]);
+     const RATIO_AWARE_MODES = RATIO_AWARE_TYPES;
     const isRatioAware = RATIO_AWARE_MODES.has(mode);
     // renderScale supersamples the export (crisp photos). Ratio-aware modes
     // render directly at the target aspect; the rest render 1080² and get
@@ -4480,7 +4486,7 @@ export default function MediaTool() {
     // whole design at the target aspect; every other mode renders at
     // 1080×1080 and gets centered into the target frame by wrapForExport, so
     // its top-anchored layout doesn't clump at the top with dead space below.
-    const RATIO_AWARE_ZIP_MODES = new Set(["cover", "spotlight", "photo", "news", "poster", "press", "features", "countdown"]);
+    const RATIO_AWARE_ZIP_MODES = RATIO_AWARE_TYPES;
     const FOCAL_KEY_MAP = {
       cover:     ["coverFocalX",   "coverFocalY"],
       list:      ["listFocalX",    "listFocalY"],
@@ -5900,7 +5906,7 @@ export default function MediaTool() {
     // 1080×1080 and gets CENTERED into the target frame by wrapForExport,
     // so its top-anchored layout doesn't sit high with dead space below.
     const slideTarget = EXPORT_RATIOS[exportRatio] || EXPORT_RATIOS["1:1"];
-    const RATIO_AWARE_SLIDE_TYPES = new Set(["cover", "spotlight", "photo", "news", "poster", "press", "features", "countdown"]);
+    const RATIO_AWARE_SLIDE_TYPES = RATIO_AWARE_TYPES;
     const isRatioAwareSlide = RATIO_AWARE_SLIDE_TYPES.has(s.type);
     renderSlide(cv, s.type, s.snapshot, i+1, carousel.length, i, isRatioAwareSlide ? slideTarget : null, EXPORT_SCALE);
     return isRatioAwareSlide
