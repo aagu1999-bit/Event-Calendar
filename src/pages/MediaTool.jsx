@@ -3610,9 +3610,9 @@ export default function MediaTool() {
   // turn it off to keep only the bottom footer/logo watermark over a clean bg.
   const [bgPrint, setBgPrint] = useState(true);
   const [fontPairKey, setFontPairKey] = useState("default");
-  // Aspect ratio applied at export time — preview stays 1:1 since the
+  // Aspect ratio applied at export time (default 4:5, IG feed portrait) — preview stays 1:1 since the
   // renderers are coded for 1080×1080.
-  const [exportRatio, setExportRatio] = useState("1:1");
+  const [exportRatio, setExportRatio] = useState("4:5");
   // Download ▾ split-button menu (in the unified bottom action bar). The left
   // half downloads the default PNG; the caret opens ZIP / News-clip options.
   const [dlMenuOpen, setDlMenuOpen] = useState(false);
