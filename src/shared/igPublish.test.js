@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { parseRejectedTagUsernames, createWithTagFallback, looksLikeTagError, parseHandleInput, splitIntoCarousels, removeBlockedUserTags, planScheduledPosts } from "./igPublish.js";
+import { parseRejectedTagUsernames, createWithTagFallback, looksLikeTagError, parseHandleInput, splitIntoCarousels, removeBlockedUserTags, planScheduledPosts, computeSlideSchedule, parseClockInput } from "./igPublish.js";
 
 // Fake container call: rejects any body whose tags include a handle in `bad`.
 // `named` controls whether the error names the offending users.
@@ -186,5 +186,33 @@ describe("planScheduledPosts", () => {
     const [p] = planScheduledPosts({ slides: [sl(null, 0)], scheduleFor });
     assert.equal(p.immediate, true);
     assert.equal(p.label, "Posts · 1 slide");
+  });
+});
+
+describe("separate feed and story times", () => {
+  const slides = [{ slideIndex: 0, day: "Fri" }, { slideIndex: 1, day: "Fri" }, { slideIndex: 2, day: "Sat" }];
+  const at = (h, m = 0) => (day) => computeSlideSchedule({ day, friDate: "12/18", now: new Date(2026, 11, 1), time: { hour: h, minute: m } });
+  it("parses clock input", () => {
+    assert.deepEqual(parseClockInput("09:30"), { hour: 9, minute: 30 });
+    assert.equal(parseClockInput("25:00"), null);
+    assert.equal(parseClockInput(""), null);
+  });
+  it("time override changes the time of day only", () => {
+    const r = at(18, 15)("Sat");
+    const d = new Date(r.scheduledAt);
+    assert.deepEqual([d.getDate(), d.getHours(), d.getMinutes()], [19, 18, 15]);
+  });
+  it("different story time → a feed post and a Stories-only post per day", () => {
+    const posts = planScheduledPosts({ slides, scheduleFor: at(11), storyScheduleFor: at(18) });
+    assert.equal(posts.length, 4);
+    const fri = posts.filter((p) => p.day === "Fri");
+    assert.deepEqual(fri.map((p) => [p.storyOnly, p.alsoStory]), [[false, false], [true, true]]);
+    assert.ok(fri[1].scheduledAt > fri[0].scheduledAt);
+    assert.match(fri[1].label, /Stories \(2\)/);
+  });
+  it("same time keeps one combined post", () => {
+    const posts = planScheduledPosts({ slides, scheduleFor: at(11), storyScheduleFor: at(11) });
+    assert.equal(posts.length, 2);
+    assert.equal(posts[0].storyOnly, undefined);
   });
 });
