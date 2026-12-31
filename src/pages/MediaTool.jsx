@@ -11,6 +11,7 @@ import { AiSlideGeneratorModal } from "../shared/AiSlideGeneratorModal.jsx";
 import { AiTemplateFillModal } from "../shared/AiTemplateFillModal.jsx";
 import { CuratorialMatrixModal } from "../shared/CuratorialMatrixModal.jsx";
 import { PublishInstagramModal } from "../shared/PublishInstagramModal.jsx";
+import { PublishTikTokModal } from "../shared/PublishTikTokModal.jsx";
 import { EVENT_TIERS } from "../shared/matrixEnums.js";
 import { eventMatrixToFillSeed, previewDeskFromEvent } from "../shared/eventMatrixToFillSeed.js";
 import { NewsScoutModal } from "../shared/NewsScoutModal.jsx";
@@ -4470,6 +4471,7 @@ export default function MediaTool() {
   // "carousel") and whether the modal is open.
   const [igOpen, setIgOpen] = useState(false);
   const [igSource, setIgSource] = useState("single");
+  const [ttOpen, setTtOpen] = useState(false);
 
   // === CAROUSEL COMPOSER ===
   const renderSlide = (cv, type, s, dotsNum, dotsTot, slideIdx = 0, exportTarget = null, renderScale = 1) => {
@@ -5961,6 +5963,14 @@ export default function MediaTool() {
     if (source === "carousel" && carousel.length === 0) return;
     setIgSource(source);
     setIgOpen(true);
+  };
+
+  // Post to TikTok: same slides and same renderer as Instagram, so the image
+  // matches. TikTok takes 1:1 / 4:5 / 9:16 photos; the export ratio is kept.
+  const openTikTokPost = (source) => {
+    if (source === "carousel" && carousel.length === 0) return;
+    setIgSource(source);
+    setTtOpen(true);
   };
 
   // JPEG capped at 1440px wide (Instagram's limit) so ten slides stay well
@@ -7726,6 +7736,14 @@ export default function MediaTool() {
                         <span style={{width:22,textAlign:"center"}}>📱</span>
                         <span><span style={{...DL_MENU_TITLE, color:"#F472B6"}}>Post to Instagram — carousel</span><span style={DL_MENU_SUB}>{carousel.length ? `All ${carousel.length} slides as one post` : "Add slides to the carousel first"}</span></span>
                       </button>
+                      <button role="menuitem" onClick={()=>{ setDlMenuOpen(false); openTikTokPost("single"); }} style={DL_MENU_ITEM}>
+                        <span style={{width:22,textAlign:"center"}}>🎵</span>
+                        <span><span style={{...DL_MENU_TITLE, color:"#25F4EE"}}>Post to TikTok — this slide</span><span style={DL_MENU_SUB}>One photo · draft to inbox or post now</span></span>
+                      </button>
+                      <button role="menuitem" onClick={()=>{ if(carousel.length){ setDlMenuOpen(false); openTikTokPost("carousel"); } }} disabled={!carousel.length} style={{...DL_MENU_ITEM, opacity:!carousel.length?0.4:1, cursor:!carousel.length?"not-allowed":"pointer"}}>
+                        <span style={{width:22,textAlign:"center"}}>🎵</span>
+                        <span><span style={{...DL_MENU_TITLE, color:"#25F4EE"}}>Post to TikTok — carousel</span><span style={DL_MENU_SUB}>{carousel.length ? `All ${carousel.length} slides as one photo post` : "Add slides to the carousel first"}</span></span>
+                      </button>
                       {MOTION_MODES.has(mode) && motionUrl && (
                         <>
                           <div style={{height:1,background:"rgba(245,240,232,0.06)",margin:"4px 6px"}} />
@@ -7833,6 +7851,13 @@ export default function MediaTool() {
         slideHandles={igSource === "carousel" ? carousel.map((sl) => (sl.igHandle ? [sl.igHandle] : [])) : [[]]}
         editableTags
         slideLabels={igSource === "carousel" ? carousel.map((sl, i) => `Slide ${i + 1} · ${sl.type}`) : [`${mode} slide`]}
+        defaultCaption={igDefaultCaption}
+        renderSlideToBlob={renderIgBlob}
+      />
+      <PublishTikTokModal
+        open={ttOpen}
+        onClose={() => setTtOpen(false)}
+        slideCount={igSource === "carousel" ? carousel.length : 1}
         defaultCaption={igDefaultCaption}
         renderSlideToBlob={renderIgBlob}
       />
