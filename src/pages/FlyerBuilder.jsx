@@ -6,6 +6,7 @@ import { tagPngWithCgeExport } from "../shared/pngMetadata.js";
 import { PhotoLibraryModal } from "../shared/PhotoLibraryModal.jsx";
 import { ExportLibraryModal } from "../shared/ExportLibraryModal.jsx";
 import { PublishInstagramModal } from "../shared/PublishInstagramModal.jsx";
+import { PublishTikTokModal } from "../shared/PublishTikTokModal.jsx";
 
 // ==================== CONTROL-PANE STYLES & PRIMITIVES ====================
 // Defined at module scope (NOT inside FlyerBuilder) so React doesn't
@@ -1627,6 +1628,7 @@ export default function FlyerBuilder() {
   // Post-to-Instagram. flyerHandle is the loaded event's IG handle, used to
   // prefill the tag box; the operator can edit it in the modal.
   const [igOpen, setIgOpen] = useState(false);
+  const [ttOpen, setTtOpen] = useState(false);
   const [flyerHandle, setFlyerHandle] = useState("");
 
   const flyerCaptionDraft = () => {
@@ -2193,6 +2195,27 @@ export default function FlyerBuilder() {
         >
           📱 Post to Instagram
         </button>
+        <button
+          onClick={() => setTtOpen(true)}
+          disabled={isExporting}
+          title="Post this flyer to TikTok (draft to inbox or post now)"
+          style={{
+            width: "100%",
+            padding: "12px",
+            marginTop: "8px",
+            background: "rgba(37,244,238,0.10)",
+            color: "#25F4EE",
+            border: "1px solid rgba(37,244,238,0.4)",
+            borderRadius: "6px",
+            fontSize: "0.8rem",
+            fontWeight: 700,
+            letterSpacing: "2px",
+            textTransform: "uppercase",
+            cursor: isExporting ? "wait" : "pointer",
+            fontFamily: "inherit",
+          }}
+        >
+          🎵 Post to TikTok</button>
         <div style={{ fontSize: "0.55rem", color: "rgba(245,240,232,0.4)", letterSpacing: "0.5px", marginTop: "6px", textAlign: "center" }}>
           2160×2700 (2× density) · IG-ready
         </div>
@@ -2250,6 +2273,13 @@ export default function FlyerBuilder() {
         slideHandles={[[flyerHandle]]}
         editableTags
         slideLabels={["Flyer"]}
+        defaultCaption={flyerCaptionDraft()}
+        renderSlideToBlob={flyerToJpegBlob}
+      />
+      <PublishTikTokModal
+        open={ttOpen}
+        onClose={() => setTtOpen(false)}
+        slideCount={1}
         defaultCaption={flyerCaptionDraft()}
         renderSlideToBlob={flyerToJpegBlob}
       />

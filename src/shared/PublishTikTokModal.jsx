@@ -28,7 +28,7 @@ export function defaultTikTokTitle(caption) {
   return stripBlockedIgMentions(first).slice(0, TITLE_MAX);
 }
 
-export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, renderSlideToBlob }) {
+export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, onGenerateCaption, renderSlideToBlob }) {
   const [caption, setCaption] = useState("");
   const [title, setTitle] = useState("");
   const [mode, setMode] = useState("draft");
@@ -43,6 +43,19 @@ export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, 
     setTitle(defaultTikTokTitle(c));
     setMsg(null);
     setBusy(false);
+    // No caption yet: draft one the same way the Instagram window does.
+    if (!c.trim() && typeof onGenerateCaption === "function") {
+      let live = true;
+      Promise.resolve(onGenerateCaption())
+        .then((draft) => {
+          if (!live || !draft) return;
+          const d = stripBlockedIgMentions(String(draft));
+          setCaption((cur) => (cur.trim() ? cur : d));
+          setTitle((cur) => (cur.trim() ? cur : defaultTikTokTitle(d)));
+        })
+        .catch(() => {});
+      return () => { live = false; };
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
