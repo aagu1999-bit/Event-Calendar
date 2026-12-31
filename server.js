@@ -3195,6 +3195,126 @@ app.post("/api/instagram/publish-carousel", express.json({ limit: "64mb" }), asy
   }
 });
 
+// === TIKTOK ==========================================================
+//
+// "Post to TikTok" sends the same finished slides as a TikTok photo post
+// through Composio's TikTok toolkit. Two modes:
+//   draft  (default) - TikTok drops the post into the account's inbox; the
+//                      operator opens the TikTok app, picks music, taps Post.
+//   direct           - TikTok publishes at once (TikTok only allows this for
+//                      audited apps; otherwise it must be "Only me").
+// Image links reuse the temporary image host above. TikTok only pulls from
+// domains verified in its developer portal, so a 403 here is explained in
+// plain words rather than passed through.
+const TIKTOK_ACCOUNT = {
+  org: "primary",
+  id: process.env.TIKTOK_COMPOSIO_ACCOUNT_ID || "tiktok_poney-normal",
+};
+const TIKTOK_MAX_SLIDES = 35;
+const TIKTOK_PRIVACY = new Set(["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]);
+
+// Finds the first value for `key` anywhere in a nested Composio/TikTok reply.
+function deepFind(obj, key, depth = 0) {
+  if (!obj || typeof obj !== "object" || depth > 6) return undefined;
+  if (obj[key] !== undefined && obj[key] !== null && obj[key] !== "") return obj[key];
+  for (const v of Object.values(obj)) {
+    const found = deepFind(v, key, depth + 1);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+// TikTok can answer "successful" while a nested error says otherwise.
+function tiktokNestedError(data) {
+  const e = deepFind(data, "error");
+  if (!e) return null;
+  if (typeof e === "string") return e;
+  const code = e.code;
+  if (!code || code === "ok") return null;
+  return `${code}${e.message ? `: ${e.message}` : ""}`;
+}
+
+function explainTiktokError(raw) {
+  const t = String(raw || "");
+  if (/url_ownership_unverified|verified domain|url prefix|403/i.test(t)) {
+    return "TikTok refused the image links. It only pulls photos from a domain verified in TikTok's developer portal, and this app's domain isn't verified there yet. (" + t.slice(0, 200) + ")";
+  }
+  if (/unaudited_client|private accounts/i.test(t)) {
+    return "TikTok only allows private ('Only me') posts until the app passes TikTok's audit. Use Draft to inbox, or choose 'Only me'. (" + t.slice(0, 200) + ")";
+  }
+  return t.slice(0, 500) || "TikTok did not accept the post.";
+}
+
+app.post("/api/tiktok/post-photos", express.json({ limit: "64mb" }), async (req, res) => {
+  try {
+    if (!anyComposioKeyConfigured()) {
+      return res.status(503).json({ error: "not_configured", message: "Set COMPOSIO_API_KEY in Replit Secrets." });
+    }
+    const { slides, title: rawTitle, caption: rawCaption, mode, privacy } = req.body || {};
+    if (!Array.isArray(slides) || slides.length < 1 || slides.length > TIKTOK_MAX_SLIDES) {
+      return res.status(400).json({ error: "bad_slides", message: `Need 1–${TIKTOK_MAX_SLIDES} slides.` });
+    }
+    const origin = publicOrigin(req) || "";
+    if (!origin) {
+      return res.status(500).json({ error: "no_origin", message: "Server could not resolve its own public URL. (Set IG_PUBLIC_ORIGIN.)" });
+    }
+    const direct = mode === "direct";
+    const privacyLevel = direct ? String(privacy || "SELF_ONLY") : undefined;
+    if (direct && !TIKTOK_PRIVACY.has(privacyLevel)) {
+      return res.status(400).json({ error: "bad_privacy", message: "Unknown privacy level." });
+    }
+    // Same blocked-account rule as Instagram: never @-mention it.
+    const description = String(cleanIgCaption(String(rawCaption || ""))).slice(0, 4000);
+    const title = String(cleanIgCaption(String(rawTitle || ""))).slice(0, 90);
+
+    const photo_images = slides.map((sl) => {
+      const token = makeIgTmpToken();
+      IG_TMP_IMAGES.set(token, { buf: base64JpegToBuffer(sl?.imageBase64), expiresAt: Date.now() + IG_TMP_TTL_MS });
+      return `${origin}/api/instagram/tmp-image/${token}.jpg`;
+    });
+
+    const args = {
+      photo_images,
+      photo_cover_index: 0,
+      post_mode: direct ? "DIRECT_POST" : "MEDIA_UPLOAD",
+      description,
+      ...(title ? { title } : {}),
+      ...(direct ? { privacy_level: privacyLevel } : {}),
+    };
+    let data;
+    try {
+      data = await composioExecute("TIKTOK_POST_PHOTO", TIKTOK_ACCOUNT, args);
+    } catch (err) {
+      return res.status(502).json({ error: "tiktok_failed", message: explainTiktokError(err?.message) });
+    }
+    const nested = tiktokNestedError(data);
+    if (nested) return res.status(502).json({ error: "tiktok_failed", message: explainTiktokError(nested) });
+    const publishId = deepFind(data, "publish_id") || null;
+
+    // TikTok processes asynchronously; check a few times, with backoff.
+    let status = null;
+    if (publishId) {
+      for (const wait of [3000, 5000, 8000]) {
+        await new Promise((r) => setTimeout(r, wait));
+        try {
+          const st = await composioExecute("TIKTOK_FETCH_PUBLISH_STATUS", TIKTOK_ACCOUNT, { publish_id: String(publishId) });
+          status = String(deepFind(st, "status") || "") || null;
+          const failReason = deepFind(st, "fail_reason");
+          if (failReason) return res.status(502).json({ error: "tiktok_failed", message: explainTiktokError(String(failReason)), publishId });
+          if (status && !/PROCESSING/i.test(status)) break;
+        } catch (e) {
+          console.warn("[tiktok] status check failed:", e?.message || e);
+          break;
+        }
+      }
+    }
+    return res.json({ ok: true, mode: direct ? "direct" : "draft", publishId, status, photos: photo_images.length });
+  } catch (err) {
+    console.error("[tiktok post] error:", err);
+    return res.status(500).json({ error: "publish_failed", message: String(err?.message || err) });
+  }
+});
+
 // === INSTAGRAM SCHEDULED POSTS ======================================
 //
 // "Schedule per day" queues ONE Instagram post per day (a carousel of that
