@@ -3209,29 +3209,39 @@ app.post("/api/instagram/publish-carousel", express.json({ limit: "64mb" }), asy
 //
 // The TikTok account is looked up on the app's OWN Composio key each time,
 // never hardcoded: connection ids only exist inside one Composio account.
-const TIKTOK_ORG = "primary";
+const TIKTOK_ORG = "primary"; // where "Connect TikTok" adds a new connection
 const TIKTOK_PINNED_ID = (process.env.TIKTOK_COMPOSIO_ACCOUNT_ID || "").trim();
 
-// -> { org, id, name } or null when no TikTok is connected to this key.
+// Looks on every configured Composio key (primary first), so TikTok can live
+// on a different Composio account than Instagram.
+// -> { org, id, name } or null when no TikTok is connected anywhere.
 async function findTiktokAccount() {
-  const apiKey = composioKeyForOrg(TIKTOK_ORG);
-  if (!apiKey) return null;
-  if (!isConsumerKey(apiKey)) {
-    return TIKTOK_PINNED_ID ? { org: TIKTOK_ORG, id: TIKTOK_PINNED_ID, name: null } : null;
-  }
   mcpResetSessions(); // a connection made a moment ago must be visible
-  const active = (await mcpListConnections({ apiKey, toolkit: "tiktok" }))
-    .filter((a) => a.id && String(a.status).toLowerCase() === "active");
-  const pick = TIKTOK_PINNED_ID
-    ? active.find((a) => a.id === TIKTOK_PINNED_ID)
-    : active.find((a) => a.is_default) || active[0];
-  return pick ? { org: TIKTOK_ORG, id: pick.id, name: pick.username || pick.alias || null } : null;
+  let lookupError = null;
+  for (const org of Object.keys(COMPOSIO_ORGS)) {
+    const apiKey = composioKeyForOrg(org);
+    if (!apiKey || !isConsumerKey(apiKey)) continue;
+    try {
+      const active = (await mcpListConnections({ apiKey, toolkit: "tiktok" }))
+        .filter((a) => a.id && String(a.status).toLowerCase() === "active");
+      const pick = TIKTOK_PINNED_ID
+        ? active.find((a) => a.id === TIKTOK_PINNED_ID)
+        : active.find((a) => a.is_default) || active[0];
+      if (pick) return { org, id: pick.id, name: pick.username || pick.alias || null };
+    } catch (err) {
+      // One bad key must not hide a working connection on the other.
+      console.warn(`[tiktok] lookup on Composio key "${org}" failed:`, err?.message || err);
+      lookupError = new Error(`Composio key "${org}": ${err?.message || err}`);
+    }
+  }
+  if (lookupError) throw lookupError;
+  return null;
 }
 
 app.get("/api/tiktok/account", async (_req, res) => {
   res.set("Cache-Control", "no-store");
   try {
-    if (!composioKeyForOrg(TIKTOK_ORG)) {
+    if (!anyComposioKeyConfigured()) {
       return res.status(503).json({ error: "not_configured", message: "Set COMPOSIO_API_KEY in Replit Secrets." });
     }
     const a = await findTiktokAccount();
