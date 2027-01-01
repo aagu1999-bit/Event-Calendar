@@ -1,7 +1,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { isConsumerKey, parseRpcBody, executeTool, listConnections } from "./composioMcp.js";
+import { isConsumerKey, parseRpcBody, executeTool, listConnections, createConnectionLink } from "./composioMcp.js";
 
 const KEY = "ck_test_key";
 let server, url, calls, expireNextSession, toolReply, sseMode;
@@ -117,5 +117,23 @@ describe("listConnections", () => {
     ] } } } });
     const list = await listConnections({ apiKey: KEY, url, toolkit: "instagram" });
     assert.deepEqual(list, [{ id: "instagram_armado-incite", alias: "cge", status: "active", is_default: true, username: "centralgroupevents" }]);
+  });
+});
+
+describe("TikTok connection", () => {
+  it("reads the TikTok display name", async () => {
+    reset();
+    toolReply = () => ({ successful: true, data: { results: { tiktok: { accounts: [
+      { id: "tiktok_x", alias: "a", status: "active", is_default: true, user_info: { data: { user: { display_name: "Central Group Events" } } } },
+    ] } } } });
+    const [a] = await listConnections({ apiKey: KEY, url, toolkit: "tiktok" });
+    assert.equal(a.username, "Central Group Events");
+  });
+  it("returns the sign-in link, and throws when there is none", async () => {
+    reset();
+    toolReply = () => ({ successful: true, data: { results: { tiktok: { status: "initiated", redirect_url: "https://connect.composio.dev/link/lk_1" } } } });
+    assert.equal(await createConnectionLink({ apiKey: KEY, url, toolkit: "tiktok" }), "https://connect.composio.dev/link/lk_1");
+    toolReply = () => ({ successful: true, data: { results: { tiktok: { status: "failed", error: "limit reached" } } } });
+    await assert.rejects(createConnectionLink({ apiKey: KEY, url, toolkit: "tiktok" }), /limit reached/);
   });
 });

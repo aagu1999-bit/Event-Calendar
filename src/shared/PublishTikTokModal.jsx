@@ -25,7 +25,12 @@ const PRIVACY_LABELS = {
 
 export function defaultTikTokTitle(caption) {
   const first = String(caption || "").split("\n").map((l) => l.trim()).find(Boolean) || "";
-  return stripBlockedIgMentions(first).slice(0, TITLE_MAX);
+  const t = stripBlockedIgMentions(first);
+  if (t.length <= TITLE_MAX) return t;
+  // Too long: cut at a word, never in the middle of one.
+  const cut = t.slice(0, TITLE_MAX + 1);
+  const sp = cut.lastIndexOf(" ");
+  return (sp > 40 ? cut.slice(0, sp) : t.slice(0, TITLE_MAX)).trim();
 }
 
 export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, onGenerateCaption, renderSlideToBlob }) {
@@ -35,6 +40,38 @@ export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, 
   const [privacy, setPrivacy] = useState("SELF_ONLY");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null); // { ok, text }
+  // null = checking, else { connected, name, error }
+  const [acct, setAcct] = useState(null);
+  const [connectUrl, setConnectUrl] = useState("");
+  const [connecting, setConnecting] = useState(false);
+
+  async function checkAccount() {
+    setAcct(null);
+    try {
+      const res = await fetch("/api/tiktok/account");
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(body?.message || `Couldn't check TikTok (${res.status})`);
+      setAcct({ connected: !!body.connected, name: body.name || null });
+      if (body.connected) { setConnectUrl(""); setMsg((m) => (m && !m.ok ? null : m)); }
+    } catch (err) {
+      setAcct({ connected: false, name: null, error: String(err?.message || err) });
+    }
+  }
+
+  async function startConnect() {
+    setConnecting(true);
+    try {
+      const res = await fetch("/api/tiktok/connect", { method: "POST" });
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 409) { await checkAccount(); return; }
+      if (!res.ok || !body.url) throw new Error(body?.message || `Couldn't start (${res.status})`);
+      setConnectUrl(body.url);
+    } catch (err) {
+      setAcct({ connected: false, name: null, error: String(err?.message || err) });
+    } finally {
+      setConnecting(false);
+    }
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -43,6 +80,8 @@ export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, 
     setTitle(defaultTikTokTitle(c));
     setMsg(null);
     setBusy(false);
+    setConnectUrl("");
+    checkAccount();
     // No caption yet: draft one the same way the Instagram window does.
     if (!c.trim() && typeof onGenerateCaption === "function") {
       let live = true;
@@ -64,7 +103,7 @@ export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, 
   const tooMany = slideCount > TIKTOK_MAX_SLIDES;
 
   async function submit() {
-    if (busy || tooMany || !slideCount) return;
+    if (busy || tooMany || !slideCount || !acct?.connected) return;
     setBusy(true);
     setMsg(null);
     try {
@@ -112,8 +151,25 @@ export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, 
           <button onClick={onClose} disabled={busy} title="Close" style={{ background: "none", border: "none", color: "rgba(245,240,232,0.5)", fontSize: "1.3rem", cursor: "pointer" }}>×</button>
         </div>
         <p style={{ margin: "8px 0 0", fontSize: "0.78rem", color: "rgba(245,240,232,0.65)" }}>
-          {slideCount} photo{slideCount === 1 ? "" : "s"} · account: Central Group Events
+          {slideCount} photo{slideCount === 1 ? "" : "s"} · {acct === null ? "checking TikTok account…" : acct.connected ? <>posting as <b data-testid="tt-account">{acct.name || "your connected TikTok"}</b></> : "TikTok not connected"}
         </p>
+        {acct && !acct.connected && (
+          <div data-testid="tt-connect" style={{ marginTop: 12, padding: "12px 14px", borderRadius: 6, fontSize: "0.82rem", lineHeight: 1.5, background: "rgba(37,244,238,0.08)", border: "1px solid rgba(37,244,238,0.35)" }}>
+            {acct.error && <div style={{ color: "#FCA5A5", marginBottom: 8 }}>{acct.error}</div>}
+            {!connectUrl ? (
+              <>
+                <div style={{ marginBottom: 10 }}>Connect the TikTok account once, then you can post from here.</div>
+                <button onClick={startConnect} disabled={connecting} data-testid="tt-connect-btn" style={{ background: "#25F4EE", color: "#0a0a0a", border: "none", borderRadius: 6, padding: "8px 14px", fontWeight: 800, cursor: "pointer" }}>{connecting ? "Getting link…" : "Connect TikTok"}</button>
+              </>
+            ) : (
+              <>
+                <div>1. <a href={connectUrl} target="_blank" rel="noopener noreferrer" data-testid="tt-connect-link" style={{ color: "#25F4EE", fontWeight: 700 }}>Open the TikTok sign-in</a>. Make sure TikTok is signed in to the right account. The link lasts 10 minutes.</div>
+                <div style={{ margin: "6px 0 10px" }}>2. After you approve it, come back here:</div>
+                <button onClick={checkAccount} data-testid="tt-recheck" style={{ background: "#25F4EE", color: "#0a0a0a", border: "none", borderRadius: 6, padding: "8px 14px", fontWeight: 800, cursor: "pointer" }}>I've connected it</button>
+              </>
+            )}
+          </div>
+        )}
         {tooMany && (
           <p style={{ color: "#FCA5A5", fontSize: "0.8rem" }}>TikTok photo posts take at most {TIKTOK_MAX_SLIDES} images.</p>
         )}
@@ -155,9 +211,9 @@ export function PublishTikTokModal({ open, onClose, slideCount, defaultCaption, 
           <button onClick={onClose} disabled={busy} style={{ background: "none", color: "rgba(245,240,232,0.7)", border: "1px solid rgba(245,240,232,0.2)", borderRadius: 6, padding: "8px 14px", cursor: "pointer" }}>Close</button>
           <button
             onClick={submit}
-            disabled={busy || tooMany || !slideCount}
+            disabled={busy || tooMany || !slideCount || !acct?.connected}
             data-testid="tt-submit"
-            style={{ background: "#25F4EE", color: "#0a0a0a", border: "none", borderRadius: 6, padding: "8px 16px", fontWeight: 800, cursor: busy ? "wait" : "pointer", opacity: busy || tooMany ? 0.6 : 1 }}
+            style={{ background: "#25F4EE", color: "#0a0a0a", border: "none", borderRadius: 6, padding: "8px 16px", fontWeight: 800, cursor: busy ? "wait" : "pointer", opacity: busy || tooMany || !acct?.connected ? 0.6 : 1 }}
           >{busy ? "Sending…" : mode === "draft" ? "Send to TikTok inbox" : "Post to TikTok"}</button>
         </div>
       </div>

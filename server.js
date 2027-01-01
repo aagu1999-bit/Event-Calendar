@@ -35,7 +35,7 @@ import {
 } from "./apifyInstagram.js";
 import * as eventStoreDb from "./eventStoreDb.js";
 import * as perplexityResearch from "./perplexityResearch.js";
-import { isConsumerKey, executeTool as mcpExecuteTool, listConnections as mcpListConnections } from "./composioMcp.js";
+import { isConsumerKey, executeTool as mcpExecuteTool, listConnections as mcpListConnections, createConnectionLink as mcpCreateConnectionLink, resetSessions as mcpResetSessions } from "./composioMcp.js";
 import { createWithTagFallback, removeBlockedUserTags, IG_CAROUSEL_MAX, IG_CAROUSEL_TRY_MAX } from "./src/shared/igPublish.js";
 import { scrubForWebsite, stripBlockedIgMentions } from "./src/shared/blockedAccounts.js";
 import { getPool } from "./db.js";
@@ -3206,10 +3206,60 @@ app.post("/api/instagram/publish-carousel", express.json({ limit: "64mb" }), asy
 // Image links reuse the temporary image host above. TikTok only pulls from
 // domains verified in its developer portal, so a 403 here is explained in
 // plain words rather than passed through.
-const TIKTOK_ACCOUNT = {
-  org: "primary",
-  id: process.env.TIKTOK_COMPOSIO_ACCOUNT_ID || "tiktok_poney-normal",
-};
+//
+// The TikTok account is looked up on the app's OWN Composio key each time,
+// never hardcoded: connection ids only exist inside one Composio account.
+const TIKTOK_ORG = "primary";
+const TIKTOK_PINNED_ID = (process.env.TIKTOK_COMPOSIO_ACCOUNT_ID || "").trim();
+
+// -> { org, id, name } or null when no TikTok is connected to this key.
+async function findTiktokAccount() {
+  const apiKey = composioKeyForOrg(TIKTOK_ORG);
+  if (!apiKey) return null;
+  if (!isConsumerKey(apiKey)) {
+    return TIKTOK_PINNED_ID ? { org: TIKTOK_ORG, id: TIKTOK_PINNED_ID, name: null } : null;
+  }
+  mcpResetSessions(); // a connection made a moment ago must be visible
+  const active = (await mcpListConnections({ apiKey, toolkit: "tiktok" }))
+    .filter((a) => a.id && String(a.status).toLowerCase() === "active");
+  const pick = TIKTOK_PINNED_ID
+    ? active.find((a) => a.id === TIKTOK_PINNED_ID)
+    : active.find((a) => a.is_default) || active[0];
+  return pick ? { org: TIKTOK_ORG, id: pick.id, name: pick.username || pick.alias || null } : null;
+}
+
+app.get("/api/tiktok/account", async (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    if (!composioKeyForOrg(TIKTOK_ORG)) {
+      return res.status(503).json({ error: "not_configured", message: "Set COMPOSIO_API_KEY in Replit Secrets." });
+    }
+    const a = await findTiktokAccount();
+    return res.json({ connected: !!a, name: a?.name || null });
+  } catch (err) {
+    console.error("[tiktok account]", err);
+    return res.status(502).json({ error: "lookup_failed", message: String(err?.message || err) });
+  }
+});
+
+// Only hands out a sign-in link while nothing is connected, so a stray call
+// can't attach a second account next to the real one.
+app.post("/api/tiktok/connect", async (_req, res) => {
+  try {
+    const apiKey = composioKeyForOrg(TIKTOK_ORG);
+    if (!isConsumerKey(apiKey)) {
+      return res.status(503).json({ error: "not_configured", message: "Connecting from here needs a ck_ COMPOSIO_API_KEY in Replit Secrets." });
+    }
+    const a = await findTiktokAccount();
+    if (a) return res.status(409).json({ error: "already_connected", message: `TikTok is already connected${a.name ? ` as ${a.name}` : ""}.` });
+    const url = await mcpCreateConnectionLink({ apiKey, toolkit: "tiktok", alias: "cge-tiktok" });
+    return res.json({ url });
+  } catch (err) {
+    console.error("[tiktok connect]", err);
+    return res.status(502).json({ error: "connect_failed", message: String(err?.message || err) });
+  }
+});
+
 const TIKTOK_MAX_SLIDES = 35;
 const TIKTOK_PRIVACY = new Set(["PUBLIC_TO_EVERYONE", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "SELF_ONLY"]);
 
@@ -3258,6 +3308,10 @@ app.post("/api/tiktok/post-photos", express.json({ limit: "64mb" }), async (req,
     if (!origin) {
       return res.status(500).json({ error: "no_origin", message: "Server could not resolve its own public URL. (Set IG_PUBLIC_ORIGIN.)" });
     }
+    const account = await findTiktokAccount();
+    if (!account) {
+      return res.status(409).json({ error: "not_connected", message: "TikTok isn't connected to this app yet. Press Connect TikTok, sign in, then send again." });
+    }
     const direct = mode === "direct";
     const privacyLevel = direct ? String(privacy || "SELF_ONLY") : undefined;
     if (direct && !TIKTOK_PRIVACY.has(privacyLevel)) {
@@ -3283,7 +3337,7 @@ app.post("/api/tiktok/post-photos", express.json({ limit: "64mb" }), async (req,
     };
     let data;
     try {
-      data = await composioExecute("TIKTOK_POST_PHOTO", TIKTOK_ACCOUNT, args);
+      data = await composioExecute("TIKTOK_POST_PHOTO", account, args);
     } catch (err) {
       return res.status(502).json({ error: "tiktok_failed", message: explainTiktokError(err?.message) });
     }
@@ -3297,7 +3351,7 @@ app.post("/api/tiktok/post-photos", express.json({ limit: "64mb" }), async (req,
       for (const wait of [3000, 5000, 8000]) {
         await new Promise((r) => setTimeout(r, wait));
         try {
-          const st = await composioExecute("TIKTOK_FETCH_PUBLISH_STATUS", TIKTOK_ACCOUNT, { publish_id: String(publishId) });
+          const st = await composioExecute("TIKTOK_FETCH_PUBLISH_STATUS", account, { publish_id: String(publishId) });
           status = String(deepFind(st, "status") || "") || null;
           const failReason = deepFind(st, "fail_reason");
           if (failReason) return res.status(502).json({ error: "tiktok_failed", message: explainTiktokError(String(failReason)), publishId });
