@@ -165,6 +165,25 @@ export async function listConnections({ apiKey, toolkit, url }) {
     alias: a.alias ?? null,
     status: a.status ?? null,
     is_default: a.is_default ?? null,
-    username: a.user_info?.username ?? null,
+    username: a.user_info?.username ?? a.user_info?.data?.user?.display_name ?? null,
   }));
 }
+
+// Starts a new connection for a toolkit on the key's own Composio account and
+// returns the sign-in link the operator has to open.
+export async function createConnectionLink({ apiKey, toolkit, alias, url }) {
+  const result = await mcpCallTool({
+    apiKey, url, name: "COMPOSIO_MANAGE_CONNECTIONS",
+    args: { toolkits: [{ name: toolkit, action: "add", ...(alias ? { alias } : {}) }] },
+  });
+  const payload = toolResultPayload(result);
+  const entry = payload?.data?.results?.[toolkit];
+  const link = entry?.redirect_url;
+  if (result?.isError || payload?.successful === false || !/^https:\/\//.test(String(link || ""))) {
+    throw new Error(`composio connect ${toolkit} failed: ${errorText(entry?.error, payload?.error, entry?.message, payload?.message) || "no sign-in link returned"}`);
+  }
+  return link;
+}
+
+// Forget cached MCP sessions so a just-added connection is picked up.
+export function resetSessions() { sessions.clear(); }
